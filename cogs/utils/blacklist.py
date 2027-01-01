@@ -1,6 +1,6 @@
 """Keeps banned users and servers from using WordCounter.
 
-Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` wraps discord.py's INTERACTION_CREATE parser to answer them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and changed by /owner blacklist. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's.
+Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` adds an interaction gate that answers them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and kept in line with it by `entry`, `add` and `remove`, which every ban, lifted ban and look at one goes through. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's. The one event of a banned server that every cog gets is WordCounter leaving it, because that is when they drop what they hold for it.
 """
 
 from __future__ import annotations
@@ -9,9 +9,13 @@ import logging
 from typing import Any
 from collections.abc import Iterator, Sequence
 import discord
+from cogs.utils import discord_shims
+from cogs.utils.background import Background
 from cogs.utils.components import ERROR_COLOR, create_v2_view
 from cogs.utils.config import SUPPORT_EMAIL, SUPPORT_URL
+from cogs.utils.mysql import answer_lost
 from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.stored_data import BlacklistEntry
 
 log = logging.getLogger(__name__)
 
@@ -20,10 +24,15 @@ SERVER = "server"
 # The cog attribute that opts a cog in to a banned user's events.
 GUARD = "acts_on_blacklisted"
 USER_TYPES = (discord.user.BaseUser, discord.Member)
-# High-frequency internal or non-actionable gateway events that never need blacklist reflection.
-_SKIP_EVENTS = frozenset({"socket_raw_receive", "socket_response", "socket_event_type", "presence_update", "typing"})
-# Keeps the refusal tasks referenced until they finish, because the event loop only holds weak references to tasks.
-_TASKS: set[asyncio.Task] = set()
+# WordCounter leaving a server: every cog hears of it, banned server or not, because that is when they forget it.
+_LEFT = "guild_remove"
+# Never checked: frequent events that no cog acts on, and `_LEFT`.
+_SKIP_EVENTS = frozenset(
+    {"socket_raw_receive", "socket_response", "socket_event_type", "presence_update", "typing", _LEFT}
+)
+_background = Background()
+# Held from a read or write of one ban until memory follows it, so two at once can't leave memory with the older one.
+_changing = asyncio.Lock()
 
 
 def ids(bot: Any) -> set[int]:
@@ -78,7 +87,7 @@ def blocked_by(bot: Any, args: Sequence[Any]) -> str | None:
 
 
 def screen(bot: Any, event: str, args: Sequence[Any], kwargs: dict[str, Any]) -> bool:
-    """Returns True if the event is blocked, and MyBot.dispatch then drops it.
+    """Returns True if the event is blocked, and MyBot.dispatch then drops it. WordCounter leaving a server never is.
 
     When only a user is banned, the listeners of cogs with `acts_on_blacklisted` still get the event, scheduled directly. Only cog listeners are re-sent, not the bot's own handlers.
     """
@@ -91,7 +100,7 @@ def screen(bot: Any, event: str, args: Sequence[Any], kwargs: dict[str, Any]) ->
         name = "on_" + event
         for listener in bot.extra_events.get(name, ()):
             if getattr(getattr(listener, "__self__", None), GUARD, False):
-                bot._schedule_event(listener, name, *args, **kwargs)
+                discord_shims.send_event(bot, listener, name, *args, **kwargs)
     return True
 
 
@@ -103,16 +112,20 @@ def _snowflake(value: Any) -> int | None:
 
 
 def blocked_kind(bot: Any, data: dict) -> str | None:
-    """Runs the same check on a raw INTERACTION_CREATE payload, before discord.py builds an Interaction from it. Returns USER, SERVER or None, looking at the user first."""
+    """Checks a raw INTERACTION_CREATE payload before discord.py builds an `Interaction`. Returns `USER`, `SERVER` or None (checking user first). Swallows errors so a parser failure never drops the gateway connection."""
     blocked = ids(bot)
     if not blocked:
         return None
-    user = (data.get("member") or {}).get("user") or data.get("user") or {}
-    if _snowflake(user.get("id")) in blocked:
-        return USER
-    if _snowflake(data.get("guild_id")) in blocked:
-        return SERVER
-    return None
+    try:
+        user = (data.get("member") or {}).get("user") or data.get("user") or {}
+        if _snowflake(user.get("id")) in blocked:
+            return USER
+        if _snowflake(data.get("guild_id")) in blocked:
+            return SERVER
+        return None
+    except Exception as error:
+        log.warning("Couldn't check an interaction against the blacklist: %s", error)
+        return None
 
 
 def banned_view(kind: str) -> discord.ui.LayoutView:
@@ -127,7 +140,7 @@ def banned_view(kind: str) -> discord.ui.LayoutView:
 
 
 async def _refuse(interaction: discord.Interaction, kind: str) -> None:
-    """Answers an interaction from a banned user, or in a banned server, with the ban notice that only the person who triggered it sees, or with no choices for autocomplete. Discord errors are only logged."""
+    """Answers an interaction from a banned user, or in a banned server, with the ban notice that only the person who triggered it sees, or with no choices for autocomplete. Errors are only logged."""
     try:
         if interaction.type is discord.InteractionType.autocomplete:
             await interaction.response.autocomplete([])
@@ -135,33 +148,65 @@ async def _refuse(interaction: discord.Interaction, kind: str) -> None:
             await interaction.response.send_message(view=banned_view(kind), ephemeral=True)
     except DISCORD_REST_ERRORS as error:
         log.debug("Could not answer a blacklisted interaction: %s", error)
+    except Exception:
+        log.warning("Couldn't answer a blacklisted interaction", exc_info=True)
 
 
 def install(bot: discord.Client) -> None:
-    """Wraps discord.py's INTERACTION_CREATE parser so banned users and servers never reach commands, buttons or modals.
+    """Call from setup_hook. The first of the interaction gates (`discord_shims.INTERACTION_GATE_ORDER`), so commands, autocomplete, buttons, menus and forms from someone banned are answered here and nothing after it sees them. Installing twice does nothing."""
 
-    That parser hands interactions straight to the command tree and the views, not through `dispatch`, so `screen` can't see them. Installing twice does nothing.
-    """
-    state = bot._connection
-    original = state.parsers["INTERACTION_CREATE"]
-    # The marker set on the wrapper below tells a second call that the parser is already wrapped.
-    if getattr(original, "blacklist_gate", False):
-        return
-
-    def parse(data: dict) -> None:
-        kind = blocked_kind(bot, data)
+    def gate(press: discord_shims.InteractionPress) -> bool:
+        kind = blocked_kind(bot, press.data)
         if kind is None:
-            original(data)
-            return
-        try:
-            interaction = discord.Interaction(data=data, state=state)
-        except Exception as error:
-            log.warning("Couldn't answer a blacklisted interaction: %s", error)
-            return
-        # The parser is not async, so the reply runs as its own task.
-        task = asyncio.get_running_loop().create_task(_refuse(interaction, kind))
-        _TASKS.add(task)
-        task.add_done_callback(_TASKS.discard)
+            return False
+        interaction = press.interaction(log, "Couldn't answer a blacklisted interaction")
+        if interaction is not None:
+            _background.spawn(_refuse(interaction, kind))
+        return True
 
-    parse.blacklist_gate = True
-    state.parsers["INTERACTION_CREATE"] = parse
+    discord_shims.add_interaction_gate(bot, "blacklist", gate)
+
+
+def uninstall(bot: discord.Client) -> None:
+    discord_shims.remove_interaction_gate(bot, "blacklist")
+
+
+async def _saved(bot: Any, target_id: int) -> BlacklistEntry | None:
+    """The ban as the database has it, with memory put in line with it. Called with `_changing` held."""
+    found = await bot.db.blacklist_entry(target_id)
+    if found is None:
+        ids(bot).discard(target_id)
+    else:
+        ids(bot).add(target_id)
+    return found
+
+
+async def entry(bot: Any, target_id: int) -> BlacklistEntry | None:
+    """Fetches the ban row for `target_id` (or None) and syncs `bot.blacklisted` with it, reconciling any earlier write whose commit reply was lost."""
+    async with _changing:
+        return await _saved(bot, target_id)
+
+
+async def add(bot: Any, target_id: int, kind: str, reason: str | None, added_by: int) -> None:
+    """Saves a ban and puts it in force. When the database's answer is lost, the list says whether it was saved, and the error is raised if it wasn't."""
+    async with _changing:
+        try:
+            # Saved before it takes effect, so a ban never lives only in memory.
+            await bot.db.add_to_blacklist(target_id, kind, reason, added_by)
+        except Exception as error:
+            if not answer_lost(error) or await _saved(bot, target_id) is None:
+                raise
+        ids(bot).add(target_id)
+
+
+async def remove(bot: Any, target_id: int) -> bool:
+    """Lifts a ban, and says whether there was one. A lost answer is settled as in `add`."""
+    async with _changing:
+        try:
+            removed = await bot.db.remove_from_blacklist(target_id)
+        except Exception as error:
+            if not answer_lost(error) or await _saved(bot, target_id) is not None:
+                raise
+            removed = True
+        ids(bot).discard(target_id)
+        return removed

@@ -9,6 +9,9 @@
 
 {% macro showcase_class(shot) %}showcase{% if not shot %} showcase--text{% endif %}{% endmacro %}
 
+{# The end of the text of a link that opens a new tab, for a screen reader. #}
+{% macro new_tab() %}<span class="sr-only"> (opens in a new tab)</span>{% endmacro %}
+
 {% macro csrf_field() %}<input type="hidden" name="csrf" value="{{ csrf }}">{% endmacro %}
 
 {% macro stat_strip(items, label, extra_class="") %}
@@ -22,8 +25,8 @@
 </dl>
 {% endmacro %}
 
-{% macro server_icon(guild, size=48) %}
-{% if guild.icon_url %}<img src="{{ guild.icon_url }}" alt="" width="{{ size }}" height="{{ size }}" loading="lazy">{% else %}<span class="server__initial" aria-hidden="true">{{ guild.name[:1] }}</span>{% endif %}
+{% macro server_icon(guild, size=48, animated=False) %}
+{% if guild.icon_url %}{{ cdn_picture(guild.icon_url, size, animated=animated, lazy=not animated) }}{% else %}<span class="server__initial" aria-hidden="true">{{ guild.name[:1] or "?" }}</span>{% endif %}
 {% endmacro %}
 
 {% macro gone_channel(now) %}
@@ -33,12 +36,59 @@
 </div>
 {% endmacro %}
 
-{% macro dropdown(label, menu, field=None) %}
+{% macro analysis_notice(analysis) %}
+<div class="alert alert--error" role="status">
+{% if analysis.running %}
+  <span class="alert__label">Busy</span>
+  <p>An analysis is running in this server. Resets come back once it finishes.</p>
+{% else %}
+  <span class="alert__label">Paused</span>
+  <p>An interrupted analysis is saved in this server. The resets switched off here come back once it is finished: run the same <code>/analyze_chat</code> command again in Discord.</p>
+{% endif %}
+</div>
+{% endmacro %}
+
+{# A form's menu of channels, from channel_groups. `first` is what it says with none picked; with needed=True the form can't be sent like that. #}
+{% macro channel_select(id, groups, first, needed=False) %}
+<div class="form-row">
+  <label for="{{ id }}">Channel</label>
+  <select class="input input--select" id="{{ id }}" name="channel"{% if needed %} required{% endif %}>
+    <option value="">{{ first }}</option>
+    {% for group in groups %}
+      <optgroup label="{{ group.label }}">
+        {% for option in group.options %}<option value="{{ option.id }}">{{ option.label }}</option>{% endfor %}
+      </optgroup>
+    {% endfor %}
+  </select>
+</div>
+{% endmacro %}
+
+{# What goes under a list of members in pages. `kept` is what the address asks for beside the page, by name. #}
+{% macro pager(total, page, pages, prev_url, next_url, kept) %}
+<div class="pager">
+  <span>{{ counted(total, "member") }} &middot; page {{ page }} of {{ pages }}</span>
+  {% if pages > 1 %}
+    <form method="get" class="pager__jump">
+      {% for name, value in kept.items() if value %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+      <label for="go-to-page">Go to page</label>
+      <input class="input" type="number" id="go-to-page" name="page" min="1" max="{{ pages }}" value="{{ page }}" required>
+      <button type="submit" class="btn btn--sm btn--ghost">Go</button>
+    </form>
+  {% endif %}
+  <span class="form-actions">
+    {% if prev_url %}<a class="btn btn--sm btn--ghost" href="{{ prev_url }}">Previous</a>{% endif %}
+    {% if next_url %}<a class="btn btn--sm btn--ghost" href="{{ next_url }}">Next</a>{% endif %}
+  </span>
+</div>
+{% endmacro %}
+
+{# A menu of links, from channel_menu, so picking one works without the script. #}
+{% macro dropdown(label, menu) %}
 <div class="form-row">
   <span class="form-label">{{ label }}</span>
   <details class="dropdown">
     <summary class="dropdown__button" aria-label="{{ label }}: {{ menu.current }}">
-      <span>{{ menu.current }}</span>
+      <span><bdi>{{ menu.current }}</bdi></span>
       <svg class="icon dropdown__chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
     </summary>
     <div class="dropdown__menu">
@@ -46,34 +96,19 @@
         {% if group.label %}<p class="dropdown__group">{{ group.label }}</p>{% endif %}
         <ul>
           {% for option in group.options %}
-            <li><a href="{{ option.url }}"{% if option.selected %} aria-current="true"{% endif %}>{{ option.label }}</a></li>
+            <li><a href="{{ option.url }}"{% if option.selected %} aria-current="true"{% endif %}><bdi>{{ option.label }}</bdi></a></li>
           {% endfor %}
         </ul>
       {% endfor %}
     </div>
   </details>
-  {% if field and menu.selected %}<input type="hidden" name="{{ field }}" value="{{ menu.selected }}">{% endif %}
 </div>
 {% endmacro %}
 
-{% macro checklist(name, groups, label, hint=None, kind="checkbox", selected=None) %}
-<fieldset class="form-row checklist-field">
-  <legend class="form-label">{{ label }}</legend>
-  <div class="checklist">
-    {% for group in groups %}
-      {% if group.label %}<p class="checklist__group">{{ group.label }}</p>{% endif %}
-      {% for option in group.options %}
-        <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if selected is not none and option.id == selected %} checked{% endif %}><span>{{ option.label }}</span></label>
-      {% endfor %}
-    {% endfor %}
-  </div>
-  {% if hint %}<p class="form-hint">{{ hint }}</p>{% endif %}
-</fieldset>
-{% endmacro %}
-
-{% macro confirm(id, text) %}
+{# The yes a form needs. With needed=False the browser sends the form without it too, for one that needs it only for some of what it can do. #}
+{% macro confirm(id, text, needed=True) %}
 <label class="check" for="{{ id }}">
-  <input type="checkbox" id="{{ id }}" name="confirm" value="yes" required>
+  <input type="checkbox" id="{{ id }}" name="confirm" value="yes"{% if needed %} required{% endif %}>
   <span>{{ text }}</span>
 </label>
 {% endmacro %}
@@ -93,7 +128,7 @@
   <h2 class="subhead display section-gap">Keywords</h2>
   <div class="chips">
     {% for keyword, count in stats.keywords %}
-      <span class="chip">{{ keyword }} &middot; {{ count|num }}</span>
+      <span class="chip"><bdi>{{ keyword }}</bdi> &middot; {{ count|num }}</span>
     {% endfor %}
   </div>
 {% endif %}
@@ -104,34 +139,38 @@
     {% for month in stats.months %}
       <details class="month" {% if loop.first %}open{% endif %}>
         <summary>
-          <h3>{{ month_name(month.month) }} {{ month.year }}</h3>
-          <p>{{ activity(month) }}</p>
+          <span class="month__name">{{ month_name(month.month) }} {{ month.year }}</span>
+          <span class="month__counts">{{ activity(month) }}</span>
         </summary>
         <div class="month__body">
           {% if month.keywords %}
             <div class="chips">
-              {% for keyword, count in month.keywords %}<span class="chip">{{ keyword }} &middot; {{ count|num }}</span>{% endfor %}
+              {% for keyword, count in month.keywords %}<span class="chip"><bdi>{{ keyword }}</bdi> &middot; {{ count|num }}</span>{% endfor %}
             </div>
           {% endif %}
-          <div class="table-wrap">
-            <table class="table">
-              <caption class="sr-only">Channels in {{ month_name(month.month) }} {{ month.year }}</caption>
-              <thead>
-                <tr><th scope="col">Channel</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th></tr>
-              </thead>
-              <tbody>
-                {% for channel in month.channels %}
-                  <tr>
-                    <th scope="row">{{ channel.label }}{% if channel.keywords %}<br><span class="muted">{% for keyword, count in channel.keywords %}{{ keyword }} {{ count|num }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</th>
-                    <td class="num">{{ channel.words|num }}</td>
-                    <td class="num">{{ channel.messages|num }}</td>
-                    <td class="num">{{ channel.attachments|num }}</td>
-                    <td class="num">{{ channel.emojis|num }}</td>
-                  </tr>
-                {% endfor %}
-              </tbody>
-            </table>
-          </div>
+          {% if month.channels %}
+            <div class="table-wrap">
+              <table class="table">
+                <caption class="sr-only">Channels in {{ month_name(month.month) }} {{ month.year }}</caption>
+                <thead>
+                  <tr><th scope="col">Channel</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th></tr>
+                </thead>
+                <tbody>
+                  {% for channel in month.channels %}
+                    <tr>
+                      <th scope="row"><bdi>{{ channel.label }}</bdi>{% if channel.keywords %}<br><span class="muted">{% for keyword, count in channel.keywords %}<bdi>{{ keyword }}</bdi> {{ count|num }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</th>
+                      <td class="num">{{ channel.words|num }}</td>
+                      <td class="num">{{ channel.messages|num }}</td>
+                      <td class="num">{{ channel.attachments|num }}</td>
+                      <td class="num">{{ channel.emojis|num }}</td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          {% else %}
+            <p class="form-hint">Voice time only this month.</p>
+          {% endif %}
         </div>
       </details>
     {% endfor %}
@@ -148,9 +187,9 @@
 <h2 class="subhead display section-gap">Swear jar</h2>
 {{ stat_strip([(jar.label, jar.balance), ("Clean streak", counted(jar.streak, "day")), ("Best streak", counted(jar.best, "day")), ("Swears", jar.swears|num)], who ~ " swear jar", "stats--tight") }}
 <div class="jar-notes">
-  {% if jar.in_debt %}<p>About <strong>{{ jar.days_to_clear|num }}</strong> more clean active {{ "day pays" if jar.days_to_clear == 1 else "days pay" }} this off.</p>{% endif %}
+  {% if jar.in_debt %}<p>About <strong>{{ jar.days_to_clear }}</strong> more clean active {{ "day pays" if jar.days_to_clear == "1" else "days pay" }} this off.</p>{% endif %}
   {% if jar.spam_until %}<p class="jar-notes__warn">Fines are doubled until {{ jar.spam_until }}. {{ jar.spam_note }}</p>{% endif %}
-  <p class="form-hint">{{ jar.week }} fined this week. A clean active day (5 or more messages, no swears) pays back {{ jar.unit }}, with bonuses at 7 and 30 days.</p>
+  <p class="form-hint">{{ jar.week }} fined this week. A clean active day (5 or more messages, no swears) pays back {{ jar.unit }}, with bonuses at 7 and 30 days in a row, then every 30 days.</p>
 </div>
 {% endmacro %}
 
@@ -160,8 +199,8 @@
 
 {% macro member_cell(guild_id, row) %}
 <span class="who">
-  {% if row.avatar_url %}<img src="{{ row.avatar_url }}" alt="" width="32" height="32" loading="lazy">{% else %}<span class="server__initial" aria-hidden="true">{{ row.name[:1] or "?" }}</span>{% endif %}
-  <a href="/dashboard/{{ guild_id }}/members/{{ row.id }}">{{ row.name }}</a>
+  {% if row.avatar_url %}{{ cdn_picture(row.avatar_url, 32, lazy=True) }}{% else %}<span class="server__initial" aria-hidden="true">{{ row.name[:1] or "?" }}</span>{% endif %}
+  <a href="/dashboard/{{ guild_id }}/members/{{ row.id }}"><bdi>{{ row.name or row.id }}</bdi></a>
 </span>
 {% endmacro %}
 
@@ -169,39 +208,37 @@
       <img class="pixel-art pixel-banner" src="/static/img/pixel/{{ name }}?v={{ pixel_version }}" alt="" aria-hidden="true" width="{{ width }}" height="{{ height }}" decoding="async">
 {% endmacro %}
 
-{# Text written for Discord, where `this` is code: every other piece between backticks is put in <code>, and every piece is escaped as usual. #}
-{% macro ticks(text) %}{% for part in text.split("`") %}{% if loop.index is even and not loop.last %}<code>{{ part }}</code>{% else %}{{ part }}{% endif %}{% endfor %}{% endmacro %}
+{# Text written for Discord, where `this` is code: every other piece between backticks is put in <code>, and every piece is escaped as usual. A backtick that nothing closes stays one. #}
+{% macro ticks(text) %}{% for part in text.split("`") %}{% if loop.index is odd %}{{ part }}{% elif loop.last %}`{{ part }}{% else %}<code>{{ part }}</code>{% endif %}{% endfor %}{% endmacro %}
 
 {# One server setting from rules.SETTINGS (web/rules_pages.py setting_fields): a switch, a number, a choice or text, with its help and a slot for a problem that the page or the dashboard's script fills. #}
 {% macro setting_field(f) %}
+{% if f.kind == "bool" %}
+{{ switch(f.name, f.label, f.value, f.help, f.error) }}
+{% else %}
 <div class="form-row setting{% if f.error %} has-error{% endif %}" data-field="{{ f.name }}">
   {% set described = "help-" ~ f.name ~ " err-" ~ f.name %}
-  {% if f.kind == "bool" %}
-    <label class="switch" for="f-{{ f.name }}">
-      <input type="checkbox" role="switch" id="f-{{ f.name }}" name="{{ f.name }}" value="1"{% if f.value %} checked{% endif %} aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-      <span class="switch__track" aria-hidden="true"></span>
-      <span class="switch__label">{{ f.label }}</span>
-    </label>
+  <label for="f-{{ f.name }}">{{ f.label }}</label>
+  {% if f.kind == "choice" %}
+    <select class="input input--select" id="f-{{ f.name }}" name="{{ f.name }}" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
+      {% for value, label in f.choices %}<option value="{{ value }}"{% if value|string == f.value|string %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select>
+  {% elif f.kind == "int" %}
+    <input class="input input--short" type="number" inputmode="numeric" id="f-{{ f.name }}" name="{{ f.name }}" min="{{ f.low }}" max="{{ f.high }}" value="{{ f.value }}" required aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
   {% else %}
-    <label for="f-{{ f.name }}">{{ f.label }}</label>
-    {% if f.kind == "choice" %}
-      <select class="input input--select" id="f-{{ f.name }}" name="{{ f.name }}" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-        {% for value, label in f.choices %}<option value="{{ value }}"{% if value|string == f.value|string %} selected{% endif %}>{{ label }}</option>{% endfor %}
-      </select>
-    {% elif f.kind == "int" %}
-      <input class="input input--short" type="number" inputmode="numeric" id="f-{{ f.name }}" name="{{ f.name }}" min="{{ f.low }}" max="{{ f.high }}" value="{{ f.value }}" required aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-    {% else %}
-      <input class="input" type="text" id="f-{{ f.name }}" name="{{ f.name }}" maxlength="{{ f.max_length }}" value="{{ f.value }}" spellcheck="false" autocomplete="off" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-    {% endif %}
+    <input class="input" type="text" id="f-{{ f.name }}" name="{{ f.name }}" maxlength="{{ f.max_length }}" value="{{ f.value }}" spellcheck="false" autocomplete="off" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
   {% endif %}
   <p class="form-hint" id="help-{{ f.name }}">{{ ticks(f.help) }}</p>
-  <p class="form-error" id="err-{{ f.name }}" role="alert"{% if not f.error %} hidden{% endif %}>{{ f.error or "" }}</p>
+  {{ field_error(f.name, f.error) }}
 </div>
+{% endif %}
 {% endmacro %}
 
-{# Tick boxes for several picks at once (channels, roles, members), each option carrying `checked`, with a problem slot like setting_field's. #}
-{% macro picklist(name, groups, label, hint=None, error=None, empty="Nothing to pick yet.") %}
-<fieldset class="form-row checklist-field{% if error %} has-error{% endif %}" data-field="{{ name }}"{% if error %} aria-invalid="true"{% endif %} aria-describedby="err-{{ name }}">
+{# Tick boxes for several picks at once (channels, roles, members), or a choice of one with kind="radio", with a problem slot like setting_field's. What is ticked carries `checked`, or is in `selected`: one id, or a list of them. `id` tells two lists of the same name on one page apart. A group can't be marked invalid (`aria-invalid` is for a single control), so its description says what is wrong. #}
+{% macro picklist(name, groups, label, hint=None, error=None, empty="Nothing to pick yet.", kind="checkbox", selected=None, id=None) %}
+{% set id = id or name %}
+{% set ticked = ([selected] if selected is string or selected is number else selected or [])|map("string")|list %}
+<fieldset class="form-row checklist-field{% if error %} has-error{% endif %}" data-field="{{ name }}" aria-describedby="{% if hint %}help-{{ id }} {% endif %}err-{{ id }}">
   <legend class="form-label">{{ label }}</legend>
   {% set ns = namespace(any=false) %}
   {% for group in groups %}{% if group.options %}{% set ns.any = true %}{% endif %}{% endfor %}
@@ -210,15 +247,15 @@
       {% for group in groups %}
         {% if group.label and group.options %}<p class="checklist__group">{{ group.label }}</p>{% endif %}
         {% for option in group.options %}
-          <label class="checklist__item"><input type="checkbox" name="{{ name }}" value="{{ option.id }}"{% if option.checked %} checked{% endif %}><span>{{ option.label }}</span></label>
+          <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if option.checked or option.id|string in ticked %} checked{% endif %}><span><bdi>{{ option.label }}</bdi></span></label>
         {% endfor %}
       {% endfor %}
     </div>
   {% else %}
     <p class="form-hint">{{ empty }}</p>
   {% endif %}
-  {% if hint %}<p class="form-hint">{{ hint }}</p>{% endif %}
-  <p class="form-error" id="err-{{ name }}" role="alert"{% if not error %} hidden{% endif %}>{{ error or "" }}</p>
+  {% if hint %}<p class="form-hint" id="help-{{ id }}">{{ hint }}</p>{% endif %}
+  {{ field_error(id, error) }}
 </fieldset>
 {% endmacro %}
 
@@ -232,16 +269,22 @@
 </fieldset>
 {% endmacro %}
 
-{# A switch for a yes-or-no part of a keyword's rule. #}
-{% macro switch(name, label, checked, hint) %}
-<div class="form-row setting" data-field="{{ name }}">
+{# A switch for a yes-or-no setting, with its help and a problem slot. #}
+{% macro switch(name, label, checked, hint, error=None) %}
+<div class="form-row setting{% if error %} has-error{% endif %}" data-field="{{ name }}">
   <label class="switch" for="f-{{ name }}">
-    <input type="checkbox" role="switch" id="f-{{ name }}" name="{{ name }}" value="1"{% if checked %} checked{% endif %} aria-describedby="help-{{ name }}">
+    <input type="checkbox" role="switch" id="f-{{ name }}" name="{{ name }}" value="1"{% if checked %} checked{% endif %} aria-describedby="help-{{ name }} err-{{ name }}"{% if error %} aria-invalid="true"{% endif %}>
     <span class="switch__track" aria-hidden="true"></span>
     <span class="switch__label">{{ label }}</span>
   </label>
-  <p class="form-hint" id="help-{{ name }}">{{ hint }}</p>
+  <p class="form-hint" id="help-{{ name }}">{{ ticks(hint) }}</p>
+  {{ field_error(name, error) }}
 </div>
+{% endmacro %}
+
+{# The problem slot of one field, inside the part of the form that has the field's `data-field`. `id` is the slot's own, because several forms on a page can have a field of that name. #}
+{% macro field_error(id, error) %}
+<p class="form-error" id="err-{{ id }}" role="alert"{% if not error %} hidden{% endif %}>{{ error or "" }}</p>
 {% endmacro %}
 
 {# The problem slot for a whole form, filled by the page or the dashboard's script. #}

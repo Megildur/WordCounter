@@ -7,9 +7,9 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import collections
 import os
 import sys
-from collections import defaultdict
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,6 +23,8 @@ from cogs import analyze_chat as A  # noqa: E402
 from cogs import stats_panel as P  # noqa: E402
 from cogs import swear_jar as J  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
+from cogs.utils import swear_store as S  # noqa: E402
+from cogs.utils.mysql import LostCommit  # noqa: E402
 
 FAILS = []
 
@@ -51,7 +53,7 @@ async def startup_retries():
 
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
     cog.bot = SimpleNamespace(db=Db(), guilds=[], get_guild=lambda gid: None, is_ready=lambda: True)
-    cog._started_up, cog._closed, cog._tasks, cog.running_guilds = False, False, set(), set()
+    cog._started_up, cog._closed, cog._tasks, cog.running_guilds = False, False, set(), {}
     with (
         mock.patch.object(A, "STARTUP_RETRY_SECONDS", 0.001),
         mock.patch.object(A, "STARTUP_RETRY_MAX_SECONDS", 0.002),
@@ -91,8 +93,19 @@ class Channel:
 async def crawl(failures, give_up=1.0):
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
     cog.bot = SimpleNamespace(blacklisted=set())
-    cog.forgotten, cog.crawl_slots = set(), asyncio.Semaphore(1)
-    run = SimpleNamespace(cursors={}, scan_before=10**18, finished={}, counts_swears=False, authors=set())
+    cog.crawl_slots = asyncio.Semaphore(1)
+    run = SimpleNamespace(
+        cursors={},
+        coverage=A.LiveCoverage([], {}, 10**18),
+        cutoff=10**18,
+        finished={},
+        counts_swears=False,
+        nobody_left=lambda: False,
+        authors=set(),
+        forgotten=set(),
+        may_read=asyncio.Event(),
+    )
+    run.may_read.set()
     channel = Channel(failures)
     progress = A.Progress()
     scope = SimpleNamespace(check=lambda c: (True, c.id))
@@ -102,7 +115,7 @@ async def crawl(failures, give_up=1.0):
         mock.patch.object(A, "CRAWL_GIVE_UP_SECONDS", give_up),
         mock.patch.object(A.log, "warning"),
     ):
-        await asyncio.wait_for(cog._crawl_channel(channel, run, [], scope, progress), 5)
+        await asyncio.wait_for(cog._crawl_channel(channel, run, scope, progress), 5)
     return run.finished.get(77), channel.reads
 
 
@@ -127,13 +140,13 @@ async def crawl_outages():
 
 
 def jar():
-    cog = J.SwearJar.__new__(J.SwearJar)
-    cog.states, cog._building = {1: object(), 2: object()}, {}
-    cog.day_counts = defaultdict(int)
-    cog._forgotten, cog._forgotten_pairs = {}, {}
-    cog.recent, cog.spam_until = defaultdict(list), {}
-    cog.last_daily, cog._pruned_day, cog._daily_last = float("-inf"), 0, {}
+    cog = J.SwearJar(SimpleNamespace(tree=mock.MagicMock()))
+    cog.states = {1: object(), 2: object()}
     return cog
+
+
+def jar_server(guild_id):
+    return SimpleNamespace(id=guild_id, unavailable=False, me=object(), get_role=lambda role_id: None)
 
 
 async def day_counts_bounded():
@@ -148,9 +161,25 @@ async def day_counts_bounded():
         cog._count_day((1, 9, 9))
         old_day_left_out = (1, 9, 9) not in cog.day_counts
 
+        class Walked(collections.defaultdict):
+            walks = 0
+
+            def __iter__(self):
+                Walked.walks += 1
+                return super().__iter__()
+
+        cog.day_counts = Walked(int, cog.day_counts)
+        for user in range(20, 220):
+            cog._count_day((1, user, 9))
+        late_walks, late_kept = Walked.walks, len(cog.day_counts)
+        # Room is made and filled with an older day than the one looked up before, which is then the day to drop.
+        del cog.day_counts[(1, 1, 11)]
+        cog._count_day((1, 5, 10))
+        cog._count_day((1, 6, 12))
+        oldest_again = sorted({day for _, _, day in cog.day_counts})
+
         class FailingDb:
-            async def jar_add_day_messages(self, rows):
-                list(rows)
+            async def jar_add_day_messages(self, counts):
                 raise mysql_errors.OperationalError(2013, "Lost connection")
 
         cog.bot = SimpleNamespace(db=FailingDb())
@@ -166,34 +195,50 @@ async def day_counts_bounded():
         f"a new count past MAX_DAY_COUNTS drops the oldest day's counts ({after_new})",
     )
     check(old_day_left_out, "a count older than everything kept is the one left out when full")
+    check(
+        late_walks <= 1 and late_kept == 5,
+        f"200 counts left out in a row look for the oldest day at most once ({late_walks} walks, {late_kept} kept)",
+    )
+    check(oldest_again == [12, 13], f"the oldest day is looked up again after a new count ({oldest_again})")
     check(kept <= 5, f"a failed flush puts its counts back within MAX_DAY_COUNTS ({kept})")
+
+
+class DailyDb:
+    """What the daily pass asks of the database, for servers with members to pay for one day: `due` gives their ids, `credit(guild_id, day)` is each payment and may raise, and `pruned` gets an entry for every pruning."""
+
+    def __init__(self, due, credit, pruned):
+        self.due, self.credit, self.pruned = due, credit, pruned
+
+    async def jar_add_day_messages(self, counts):
+        pass
+
+    async def jar_due_guilds(self, today, week):
+        return [S.DueJar(guild_id, today - 2, week, False, False) for guild_id in self.due()]
+
+    async def jar_credit_day(self, guild_id, day, active, credit_for):
+        self.credit(guild_id, day)
+        return []
+
+    async def jar_pass_quiet(self, guild_ids, day, week):
+        pass
+
+    async def jar_prune_fines(self):
+        self.pruned.append(1)
+
+    async def jar_prune_days(self, today):
+        pass
 
 
 async def daily_pass():
     cog = jar()
     paid, pruned = [], []
 
-    class Db:
-        async def jar_add_day_messages(self, rows):
-            list(rows)
+    def credit(guild_id, day):
+        if guild_id == 1:
+            raise mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
+        paid.append((guild_id, day))
 
-        async def jar_due_guilds(self, today, week):
-            return [1, 2]
-
-        async def jar_settings(self, guild_id):
-            if guild_id == 1:
-                raise mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
-            return {"processed_day": 98, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
-
-        async def jar_credit_day(self, guild_id, day, active, credit_for):
-            paid.append((guild_id, day))
-            return []
-
-        async def jar_prune_fines(self):
-            pruned.append(1)
-
-    guilds = {1: SimpleNamespace(id=1, get_role=lambda r: None), 2: SimpleNamespace(id=2, get_role=lambda r: None)}
-    cog.bot = SimpleNamespace(db=Db(), get_guild=guilds.get)
+    cog.bot = SimpleNamespace(db=DailyDb(lambda: [1, 2], credit, pruned), blacklisted=set(), get_guild=jar_server)
     with mock.patch.object(J.log, "exception"):
         await cog.run_daily(100)
     check(
@@ -214,12 +259,14 @@ async def daily_pass():
 
     cog.run_daily, cog._flush_days = flaky_daily, nothing
     # Each upkeep is a minute after the last, as the loop runs them; keep_running's wait after a database error is shorter than that.
-    minutes = iter(range(0, 600, 60))
-    with mock.patch.object(J.log, "exception"), mock.patch.object(resilience, "clock", lambda: float(next(minutes))):
+    now = 1000.0
+    with mock.patch.object(J.log, "exception"), mock.patch.object(resilience, "clock", lambda: now):
         await J.SwearJar.upkeep.coro(cog)
         after_failure = cog.last_daily
+        now += 60
         await J.SwearJar.upkeep.coro(cog)
         after_success = cog.last_daily
+        now += 60
         await J.SwearJar.upkeep.coro(cog)
     check(
         after_failure == float("-inf") and after_success != float("-inf") and len(calls) == 2,
@@ -238,25 +285,16 @@ async def daily_pass_outage():
     now, asked, paid, pruned = [0.0], [], [], []
     failing = [mysql_errors.OperationalError(2013, "Lost connection")]
 
-    class Db:
-        async def jar_due_guilds(self, today, week):
-            return [1, 2, 3]
-
-        async def jar_settings(self, guild_id):
-            asked.append(guild_id)
-            if failing and guild_id == 2:
-                raise failing[0]
-            return {"processed_day": 0, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
-
-        async def jar_credit_day(self, guild_id, day, active, credit_for):
-            paid.append(guild_id)
-            return []
-
-        async def jar_prune_fines(self):
-            pruned.append(1)
+    def credit(guild_id, day):
+        asked.append(guild_id)
+        if failing and guild_id == 2:
+            raise failing[0]
+        paid.append(guild_id)
 
     cog.bot = SimpleNamespace(
-        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+        db=DailyDb(lambda: [1, 2, 3], credit, pruned),
+        blacklisted=set(),
+        get_guild=jar_server,
     )
     with (
         mock.patch.object(J.log, "exception") as logged,
@@ -305,24 +343,15 @@ async def daily_pass_stuck_server():
     cog = jar()
     paid, pruned, stuck = set(), [], {1, 2}
 
-    class Db:
-        async def jar_due_guilds(self, today, week):
-            return [guild_id for guild_id in (1, 2, 3, 4) if guild_id not in paid]
-
-        async def jar_settings(self, guild_id):
-            if guild_id in stuck:
-                raise mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
-            return {"processed_day": 98, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
-
-        async def jar_credit_day(self, guild_id, day, active, credit_for):
-            paid.add(guild_id)
-            return []
-
-        async def jar_prune_fines(self):
-            pruned.append(1)
+    def credit(guild_id, day):
+        if guild_id in stuck:
+            raise mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
+        paid.add(guild_id)
 
     cog.bot = SimpleNamespace(
-        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+        db=DailyDb(lambda: [guild_id for guild_id in (1, 2, 3, 4) if guild_id not in paid], credit, pruned),
+        blacklisted=set(),
+        get_guild=jar_server,
     )
 
     async def passes(count):
@@ -362,13 +391,17 @@ async def roles_without_discord():
 
         error = aiohttp.ServerDisconnectedError() if user_id == 1 else TimeoutError() if user_id == 2 else None
         return SimpleNamespace(
+            id=user_id,
             roles=roles,
             add_roles=lambda *_args, **_kwargs: change(given, error),
             remove_roles=lambda *_args, **_kwargs: change(taken, error),
         )
 
     guild = SimpleNamespace(id=1, get_role=lambda role_id: role)
-    with mock.patch.object(J, "role_problem", lambda *_args: None):
+    with (
+        mock.patch.object(J, "left_alone", lambda *_args: False),
+        mock.patch.object(J, "staff_powers", lambda *_args: []),
+    ):
         try:
             await cog._set_role(
                 guild, 5, add=[member(n, []) for n in (1, 2, 3)], remove=[member(n, [role]) for n in (1, 2, 3)]
@@ -390,14 +423,14 @@ async def stats_panel_outage():
         if error:
             raise error[0]
 
-    cog = P.StatsPanel.__new__(P.StatsPanel)
-    cog.lock, cog._mutated, cog._backoff = asyncio.Lock(), set(), {}
+    cog = P.StatsPanel(None)
     cog._draw = mock.AsyncMock(return_value=(None, b""))
     cog.bot = SimpleNamespace(
         db=SimpleNamespace(
             stats_panels=mock.AsyncMock(return_value=[(1, 10, 100), (2, 20, 200), (3, 30, 300)]),
             delete_stats_panel=delete_stats_panel,
         ),
+        blacklisted=set(),
         get_guild=lambda guild_id: None,
         is_ready=lambda: True,
     )
@@ -454,7 +487,7 @@ async def stats_panel_outage():
         cog.bot.db.get_global_totals = mock.AsyncMock(side_effect=mysql_errors.OperationalError(code, "x"))
         with (
             mock.patch.object(P.people, "unique_users", lambda bot: (0, True)),
-            mock.patch.object(P, "command_reference", lambda bot: {"slash": []}),
+            mock.patch.object(P, "slash_commands", lambda bot: 0),
             mock.patch.object(P.log, "warning") as logged,
             mock.patch.object(resilience.log, "warning"),
         ):
@@ -474,13 +507,13 @@ async def stats_panel_backoff():
     panels = [(1, 10, 100), (2, 20, 200)]
     saving, missing = [], []
 
-    def refusal(status, kind=discord.HTTPException):
-        return kind(SimpleNamespace(status=status, reason="x", headers={}), "x")
+    def refusal(status, kind=discord.HTTPException, code=0):
+        return kind(SimpleNamespace(status=status, reason="x", headers={}), {"code": code, "message": "x"})
 
     class Channel:
         def __init__(self, channel_id):
             self.id, self.mention = channel_id, f"<#{channel_id}>"
-            self.guild = SimpleNamespace(id=channel_id // 10)
+            self.guild = SimpleNamespace(id=channel_id // 10, me=object())
 
         def get_partial_message(self, _message_id):
             async def edit(**_options):
@@ -499,6 +532,7 @@ async def stats_panel_backoff():
     async def set_message(*_args):
         if saving:
             raise saving[0]
+        return True
 
     guilds = {1: SimpleNamespace(id=1, unavailable=False, me=object())}
     guilds[2] = SimpleNamespace(id=2, unavailable=False, me=object())
@@ -515,6 +549,7 @@ async def stats_panel_backoff():
                 get_guild=guilds.get,
                 get_channel=Channel,
                 is_ready=lambda: True,
+                blacklisted=set(),
             )
         )
     cog._draw = mock.AsyncMock(return_value=(None, b""))
@@ -531,7 +566,7 @@ async def stats_panel_backoff():
         return tried
 
     def fresh():
-        for kept in (edits, sent, failing, saving, missing, cog._backoff):
+        for kept in (edits, sent, failing, saving, missing, cog._backoff.waits):
             kept.clear()
         cog._draw.reset_mock()
         resilience._trackers.clear()
@@ -577,7 +612,7 @@ async def stats_panel_backoff():
             f"a panel that times out every time doesn't keep the ones after it from being updated ({tried}, {edits})",
         )
 
-        gone = refusal(404, discord.NotFound)
+        gone = refusal(404, discord.NotFound, P.UNKNOWN_MESSAGE)
         for label, prepare, posts in (
             ("the permission to post it again is missing", lambda: missing.append("Send Messages"), 0),
             ("posting it again is refused", lambda: failing.update(send=refusal(403)), 2),
@@ -599,14 +634,15 @@ async def stats_panel_backoff():
         fresh()
         failing[1] = gone
         await passes(1)
-        check(not cog._backoff and sent == [1], f"a panel that was posted again doesn't wait ({cog._backoff}, {sent})")
+        waits = cog._backoff.waits
+        check(not waits and sent == [1], f"a panel that was posted again doesn't wait ({waits}, {sent})")
 
         fresh()
         failing[1], guilds[1].me = gone, None
         tried = await passes(2)
         check(
-            tried == [0, 1] and not cog._backoff,
-            f"a gap in the member cache isn't counted as a failure ({tried}, {cog._backoff})",
+            tried == [0, 1] and not cog._backoff.waits,
+            f"a gap in the member cache isn't counted as a failure ({tried}, {cog._backoff.waits})",
         )
         guilds[1].me = object()
 
@@ -617,17 +653,44 @@ async def stats_panel_backoff():
             cog._draw.await_count == 1, f"a pass with every panel waiting draws nothing ({cog._draw.await_count} drawn)"
         )
 
-        interaction = SimpleNamespace(followup=SimpleNamespace(send=mock.AsyncMock()))
-        await cog._post(interaction, (1, 10, 100), Channel(10))
-        check(list(cog._backoff) == [2], f"a panel posted anew starts without a wait ({list(cog._backoff)})")
+        await cog._post((1, 10, 100), Channel(10))
+        check(list(cog._backoff.waits) == [2], f"a panel posted anew starts without a wait ({cog._backoff.waits})")
+
+        # The COMMIT of the new place got no answer, so what the database holds afterwards decides what is said and which message goes.
+        titles = {}
+        for label, held in (
+            ("saved", {"return_value": (1, 11, 999)}),
+            ("not saved", {"return_value": (1, 10, 100)}),
+            ("unknown", {"side_effect": mysql_errors.OperationalError(2006, "gone")}),
+        ):
+            cog._delete_message = mock.AsyncMock()
+            with (
+                mock.patch.object(cog.bot.db, "save_stats_panel", mock.AsyncMock(side_effect=LostCommit(2013, "lost"))),
+                mock.patch.object(cog.bot.db, "stats_panel", mock.AsyncMock(**held)),
+            ):
+                answer = await cog._post((1, 10, 100), Channel(11))
+            titles[label] = (answer.title, [call.args[1] for call in cog._delete_message.await_args_list])
+        del cog._delete_message
+        check(
+            titles["saved"][1] == [100] and titles["saved"][0] != "Couldn't save it",
+            f"a move that was saved after all counts as one, and the old panel goes ({titles['saved']})",
+        )
+        check(
+            titles["not saved"] == ("Couldn't save it", [999]),
+            f"one that wasn't takes the new panel down and says so ({titles['not saved']})",
+        )
+        check(
+            titles["unknown"] == ("Not sure it was saved", [999]),
+            f"one nobody can tell about is never called failed ({titles['unknown']})",
+        )
         await cog.on_guild_remove(guilds[2])
-        check(not cog._backoff, f"a server that is left takes its wait along ({cog._backoff})")
+        check(not cog._backoff.waits, f"a server that is left takes its wait along ({cog._backoff.waits})")
         fresh()
         failing[1] = refusal(403)
         await passes(1)
         panels.pop(0)
         await passes(1)
-        check(not cog._backoff, f"so does a panel that is gone without an event ({cog._backoff})")
+        check(not cog._backoff.waits, f"so does a panel that is gone without an event ({cog._backoff.waits})")
     resilience._trackers.clear()
 
 

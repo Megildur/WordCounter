@@ -1,6 +1,6 @@
 """The default swear word lists and the tier constants.
 
-Words are grouped by language (English, Polish) and by tier: 1 mild, 2 explicit, 3 slurs. The markers in front of or behind a word, like a trailing *, are explained on parse_entry in swear_filter.py, which turns these entries into patterns. jar.py and the settings pages show them, and a server's own changes are stored in jar_words.
+Words are grouped by language (English, Polish) and by tier: 1 mild, 2 explicit, 3 slurs. The markers in front of or behind a word, like a trailing *, are explained on parse_entry in swear_filter.py, which turns these entries into patterns. Accents don't count there, so a word that differs from another one only by its accent (dupą from dupa) isn't listed again. jar.py and the settings pages show them, and a server's own changes are stored in jar_words.
 """
 
 from __future__ import annotations
@@ -49,8 +49,6 @@ ENGLISH: dict[int, tuple[str, ...]] = {
         "fuk",
         "fukin",
         "fuking",
-        "fukked",
-        "fukker",
         "fck*",
         "fcuk*",
         "phuck*",
@@ -99,7 +97,6 @@ ENGLISH: dict[int, tuple[str, ...]] = {
     SLUR: (
         "nigger*",
         "nigga*",
-        "niggah*",
         "nigguh*",
         "niglet*",
         "sandnigger*",
@@ -175,7 +172,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "cholera",
         "cholery",
         "cholerę",
-        "cholerą",
         "cholerny",
         "cholerna",
         "cholerne",
@@ -186,7 +182,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "dupa",
         "dupy",
         "dupie",
-        "dupą",
         "dupę",
         "dupek",
         "dupka",
@@ -258,7 +253,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "cipa",
         "cipy",
         "cipę",
-        "cipą",
         "cipie",
         "cipka",
         "cipki",
@@ -267,7 +261,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "kutas*",
         "fiut*",
         "suka",
-        "suką",
         "sukę",
         "suce",
         "sukinsyn*",
@@ -299,11 +292,9 @@ POLISH: dict[int, tuple[str, ...]] = {
         "ciota",
         "cioty",
         "ciotę",
-        "ciotą",
         "cwel*",
         "lesba",
         "lesby",
-        "lesbą",
         "żydek",
         "żydki",
         "kacap*",
@@ -315,8 +306,45 @@ POLISH: dict[int, tuple[str, ...]] = {
     ),
 }
 
-# Harmless words that a pattern would still hit, like a food or a painter's name. A match that is exactly one of these is not fined.
-SAFE_WORDS: frozenset[str] = frozenset({"shiitake", "shiitakes", "pissarro", "crappie", "crappies"})
+# Default words that match only their exact spelling, accents included, although their key has no = in front: without its accent, dupę is the English "dupe". The key stays as it is because servers' own changes are stored under it.
+SPELLING_ONLY: frozenset[str] = frozenset({"dupę"})
+
+# Harmless words that a pattern would still hit, like a food, a breed or a painter's name. A match that is exactly one of these is not fined, unless the server put the word on its own list. Japanese words written in Latin letters have a pattern instead (`_JAPANESE` in swear_filter.py).
+SAFE_WORDS: frozenset[str] = frozenset(
+    """
+    beaneries beanery crape crapes crappie crappies crapshoot crapshooter crapshooters cushite cushites cushitic dickes heebie heebies helles
+    injunction injunctions injunctive injunctively jaap jaaps japes jeebies jizzakh kushite kushites
+    mishit mishits mishitted mishitting monges moong nasrallah niggard niggardliness niggardly niggards
+    pissaro pissarro pissoir pissoirs pollack pollacks shiite shiites shiitake shiitakes shital shitake shitakes shitang shittah shittim shitzu shitzus
+    skanking slutskaya slutsk slutsky spices squawfish squawfishes squawk squawkbox squawked squawker squawkers squawking squawks squawky squawroot squawroots
+    tardes wankel wankhede woop woops
+    akshit akshita akshitha akshith ashitha darshit darshita darshith dikshit dikshita dikshitar harshit harshita harshith harshitha hrishit hrishita
+    ishitha kshitigarbha kshitij kshitija kshitiz lakshit lakshita lakshith lakshitha nishit nishith nishitha rakshit rakshita rakshith rakshitha
+    rishit rishith rishitha shitij yakshit yakshita yakshith yashit yashith yoshitha
+    """.split()
+)
+# Harmless phrases with a listed word in them. A space stands for spaces or a hyphen.
+SAFE_PHRASES: tuple[str, ...] = (
+    "spic and span",
+    "spick and span",
+    "honky tonk",
+    "honky tonks",
+    "honkey tonk",
+    "honkey tonks",
+    *(
+        f"{chink} in {whose} {armor}"
+        for chink in ("chink", "chinks")
+        for whose in ("the", "his", "her", "its", "my", "our", "their", "your")
+        for armor in ("armor", "armour")
+    ),
+    "maine coon",
+    "maine coons",
+    "doo wop",
+    "cum laude",
+    "van dyke",
+    "dick van dyke",
+    "moby dick",
+)
 
 # Language code to (display name, that language's words by tier).
 LANGUAGES: dict[str, tuple[str, dict[int, tuple[str, ...]]]] = {"en": ("English", ENGLISH), "pl": ("Polish", POLISH)}

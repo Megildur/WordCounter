@@ -1,16 +1,19 @@
 """The /help guide, the /ad poster and the welcome message sent when the bot joins a server.
 
-All three are Components v2 with a pixel-art banner from `assets/` attached as a file. The guide's text lives in `HELP_PAGES` and is shown with the shared paginator, with the link buttons on every page. In a server WordCounter is in, /ad's card is a message WordCounter posts in the channel itself, for anyone who could post it there; elsewhere it is the user's own reply. Nothing here touches the database.
+All three use Components v2 with a pixel-art banner attached from `assets/`. The guide's text lives in `HELP_PAGES` and renders via the shared paginator with a section jump menu and link buttons on every page. Command names in the guide and welcome become clickable mentions once `read_mentions` runs. In servers WordCounter belongs to, `/ad` posts its card directly to the channel (for members who could post there themselves) while elsewhere it replies as the invoker; both commands also respect the server's private-answer and command-channel rules from cached settings.
 """
 
 from __future__ import annotations
 import asyncio
-import io
 import logging
+import re
+import time
+from collections.abc import Iterable
 from pathlib import Path
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
+from cogs.utils import background, cards, discord_shims, resilience
 from cogs.utils.components import (
     ATTACH_FILES_NEEDED,
     BRAND_COLOR,
@@ -20,29 +23,40 @@ from cogs.utils.components import (
     create_v2_view,
     error_view,
     is_member_timed_out,
+    explain_private,
     make_button,
+    public_places,
+    reply_privately,
+    rules_in_time,
+    send_ephemeral,
 )
 from cogs.utils.config import BOTZILLA_URL, PRIVACY_URL, SITE_URL, SUPPORT_EMAIL, SUPPORT_URL, TERMS_URL, invite_url
-from cogs.utils.jar import SPAM_NOTE
+from cogs.utils.jar import ACTIVE_DAY_MESSAGES, CLEAN_DAY_CREDIT, REPEAT_BONUS_EVERY, SPAM_NOTE, credit_for
+from cogs.utils.resilience import DISCORD_REST_ERRORS, describe
+from cogs.utils.stored_data import Kind
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE
 from paginator import ButtonPaginator
 
 log = logging.getLogger(__name__)
+clock = time.monotonic
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 GAME_URL = f"{BOTZILLA_URL}/game"
 NO_PINGS = discord.AllowedMentions.none()
-WELCOME_NEEDS = ("view_channel", "send_messages", "embed_links", "attach_files")
+# The welcome is Components v2 with a picture, which shows without Embed Links.
+WELCOME_NEEDS = ("view_channel", "send_messages", "attach_files")
+# Seconds in which a server that removes WordCounter and adds it again gets no second welcome.
+WELCOME_COOLDOWN = 600
 # Seconds between two /ad posts in one channel, the same in Botzilla's /ad, so nobody can flood a channel with WordCounter's posts.
 AD_COOLDOWN = 60
-AD_DETAILS = (
-    "Posts a card about WordCounter for anyone to see: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a line on each part of it, and Add to server, Support server and Website buttons. Anyone can post it, to show a friend or a server what WordCounter does. "
-    "In a server WordCounter is in, WordCounter posts the card in the channel itself, without the \"used /ad\" line, and tells only you that it's up. You need Send Messages (Send Messages in Threads in a thread) and Attach Files in that channel yourself, so nobody can use it to post where they couldn't, and a timed-out member can't use it. "
-    "In a DM, a group DM or a server that only has your user-installed WordCounter, it can't post on its own, so the card is your reply to the command and Discord shows who posted it. "
-    "It can be posted once a minute in each channel, and a try that's refused or doesn't go out doesn't count. Nobody is pinged."
+AD_DETAILS = "Posts a shareable card about WordCounter: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a rundown of its features, and Add to server, Support server and Website buttons. Anyone can run it to show a friend or server what WordCounter does. In servers where WordCounter is installed, the bot posts the card directly in the channel without the \"used /ad\" header and sends you a private confirmation. You still need Send Messages (or Send Messages in Threads in a thread) and Attach Files in that channel, and timed-out members can't post it. In DMs, group DMs or servers using your user-installed WordCounter, it replies directly to your command so Discord shows who posted it. If a server restricts public replies to command channels (/settings > Replies & Display), only members with Manage Server can post it elsewhere. Limited to once a minute per channel and three times in five minutes per person; blocked or failed attempts don't use your cooldown. Nobody is pinged."
+# Each channel's /ad turn (the person's own when Discord doesn't say which channel). It is taken by hand once every check has passed (a cooldown decorator runs before them), so a refused or failed try doesn't use up the channel's minute; reading the mapping drops every channel whose minute is over, so it only holds channels used in the last minute.
+AD_COOLDOWNS = commands.CooldownMapping.from_cooldown(
+    1, AD_COOLDOWN, lambda interaction: interaction.channel_id or interaction.user.id
 )
-# Each channel's /ad turn. It is taken by hand once every check has passed (a cooldown decorator runs before them), so a refused or failed try doesn't use up the channel's minute; reading the mapping drops every channel whose minute is over, so it only holds channels used in the last minute.
-AD_COOLDOWNS = commands.CooldownMapping.from_cooldown(1, AD_COOLDOWN, lambda interaction: interaction.channel_id)
+# How many cards one person can have posted in how many seconds, so nobody can go through a server's channels with them. AD_POSTS holds when each person's last ones were, by Discord's time of the command, and nobody whose last one is older than that.
+AD_PER_PERSON = app_commands.Cooldown(3, 300)
+AD_POSTS: dict[int, list[float]] = {}
 
 # (file in assets/, filename it is attached under, alt text).
 Picture = tuple[str, str, str]
@@ -62,7 +76,7 @@ AD_POSTER: Picture = (
     "WordCounter floating above Earth beside its name and the words Who talks the most, with chat bubbles rising toward it, above signs for words, emojis, files, keywords, ranks, history, swears and stats",
 )
 
-ABOUT_TEXT = "WordCounter counts words, messages, attachments, emojis and the keywords you choose, for every member and channel, and, if you turn it on, the time members spend in voice channels. It keeps a monthly history, can count messages sent before it joined, and can run a swear jar."
+ABOUT_TEXT = "WordCounter tracks words, messages, attachments, emojis and custom keywords for every member and channel, plus voice time if you turn it on. It keeps monthly history, can count messages from before it joined, and includes a swear jar."
 BOTZILLA_TEXT = (
     "### Meet Specimen 01\n"
     "WordCounter comes from the same lab as **Botzilla**, one bot for your whole server: moderation and AutoMod, welcome cards, levels, an economy, pixel-art pets and games with friends."
@@ -71,78 +85,89 @@ GAME_TEXT = "**Botzilla: Specimen 01** is a free pixel adventure about how Botzi
 AD_PITCH = "See who talks the most in your server. WordCounter counts words, messages, attachments, emojis and your own keywords for every member and channel, and turns them into leaderboards."
 AD_FEATURES = (
     "### What it does\n"
+    "- **Any stat:** `/count` looks up words, messages, emojis or a keyword for a channel, a member or everyone over any date range.\n"
     "- **Leaderboards:** `/leaderboard` ranks words, messages, attachments, emojis, voice time, overall activity, keywords and swears, for the whole server or one channel.\n"
     "- **Member stats:** `/stats user` shows anyone's totals, month by month and channel by channel.\n"
     "- **Keywords:** count an inside joke or a catchphrase and see who says it most.\n"
+    "- **Voice time:** track how long members spend in voice channels once it's turned on.\n"
     "- **Past messages:** `/analyze_chat` counts what was said before WordCounter joined.\n"
     "- **Swear jar:** every swear costs, debt is paid back with clean streaks, and the server can save up for a goal.\n"
-    "- **Website:** see your stats in every server you share with WordCounter, and manage the servers you run."
+    "- **Server banner:** `/banner` updates your server's Discord banner with its top members and totals.\n"
+    "- **Website:** check your stats across every server you share with WordCounter, with analytics charts and full settings for servers you manage."
 )
 
-# (page title, description, [(field name, field text)]). Each page becomes one container after the welcome page.
+# (page title, description, [(field name, field text)]). Each page becomes one container after the welcome page. A field about a command starts with the command and its options in their order, `<required>` or `[optional]`, and the ones about a page of /settings have that page's name.
 HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
     (
         "Stats and leaderboards",
-        "Any number WordCounter keeps, for the whole server, a channel or a member.",
+        "Any number WordCounter keeps, for the whole server, a channel or a member. Turn `private` on in any of these commands to see the answer alone.",
         [
             (
-                "/count what [channel] [member] [timeframe]",
-                "One lookup for anything: words, messages, attachments, emojis, voice time or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
+                "/count <what> [channel] [member] [timeframe] [from] [to] [show] [scope] [private]",
+                "Look up any stat in one place: words, messages, attachments, emojis, voice time or a keyword, across a channel, category or the whole server, for one member or everyone. Pick today, the last 7 or 30 days, this or last month, this year, all time or custom dates (`from` and `to`), such as `/count what:bruh channel:#general`. Buttons on the reply switch between this channel and the whole server, and menus change the time frame or switch to top members or channels (just like `show`). Global numbers only appear when you ask with `scope`.",
             ),
             (
-                "/leaderboard [channel] [metric] [timeframe]",
+                "/leaderboard [channel] [metric] [timeframe] [private]",
                 "Rankings for words, messages, attachments, emojis, voice time, overall (a point per message and per minute in voice), keywords and swears. Pick a channel or a whole category, and a time frame like the last 7 days. A single channel also shows its month-by-month history.",
             ),
             (
-                "/stats user [member]",
+                "/stats user [user] [private]",
                 "Your totals, or a member's, with a month-by-month and channel-by-channel breakdown.",
             ),
-            ("/keyword list", "The keywords this server tracks, and what is special about how each one is counted."),
+            (
+                "/keyword list [private]",
+                "Lists the keywords this server tracks along with any custom rules on each one.",
+            ),
             (
                 "Right-click menus",
-                "Right-click a message, then Apps > Message Stats for what it counts for, or Track a Word (staff) to start counting a word in it.\n"
+                "Right-click a message, then Apps > Message Stats for what it counts for, or Track a Word to start counting a word in it (needs Manage Server).\n"
                 "Right-click a member, then Apps > User Stats or Keyword Counts.",
             ),
         ],
     ),
     (
-        "Settings",
-        "`/settings` controls what gets counted. You need the Manage Server permission.",
+        "Settings: what's counted",
+        "`/settings` controls what gets counted, and these are its first pages. You need the Manage Server permission.",
         [
             (
-                "Tracking modes",
-                "Whole server counts every channel. Add channels or categories to the ignore list to leave them out.\n"
-                "Specific channels counts only the channels and categories you pick.",
+                "Channels & Categories",
+                "Whole server mode counts every channel but the ones you add to the ignore list. Specific channels mode counts only the ones you pick. Tracking or ignoring a category applies to every channel inside it.",
             ),
-            ("Categories", "Tracking or ignoring a category applies to every channel inside it."),
             (
                 "Keywords",
-                "Words or phrases to count separately, like an inside joke or a catchphrase. Pick one to set its own rule: whole word, inside other words or a pattern, exact case, once per message, which channels (even ones nothing else is counted in), whose messages, and a milestone post, a reply or a reaction when it's said.",
+                "Words or phrases tracked separately, like an inside joke or catchphrase. Pick any keyword to customize its rule: whole word, substring or wildcard pattern, exact case, once per message, specific channels (even untracked ones), specific members or roles, plus milestone posts, replies or reactions.",
             ),
             (
-                "What's counted",
-                "Turn words, messages, files, stickers, links, emojis and keywords on or off one by one, and choose how words are counted: skip links, mentions, custom emojis, code or short words.",
+                "What's Counted",
+                "Turn words, messages, files, stickers, links, emojis and keywords on or off one by one.",
             ),
+            ("How Words Are Counted", "Skip links, mentions, custom emojis, code or short words."),
             (
-                "Who & where",
+                "Who & Where",
                 "Count threads, forum posts, voice channel chats, bots and webhooks or not, follow edits and deletes, ignore roles or members, and skip messages that start with another bot's command prefix.",
             ),
+        ],
+    ),
+    (
+        "Settings: voice, replies and tools",
+        "The other pages of `/settings`, and the server banner. You need the Manage Server permission.",
+        [
             (
-                "Voice time",
-                "Count how long members spend in voice channels (off until you turn it on; only the time, never audio), and choose whether muted, deafened or lone members count. The AFK channel, bots and anything the server doesn't count are left out.",
+                "Voice Time",
+                "Track how long members spend in voice and stage channels (off by default; only duration is stored, never audio), and choose whether muted, deafened or solo members count. The AFK channel, bots and ignored channels, roles or members are skipped.",
             ),
             (
-                "Replies & display",
+                "Replies & Display",
                 "Answer lookups privately, keep public answers in command channels, pick the default time frame and your time zone, show members who left, and choose whether this server shares its totals with the global numbers and offers a Global button.",
             ),
-            ("Quick setups", "Keyword tracker, Full analytics or Silent tracking sets several of these in one press."),
+            ("Quick Setups", "Keyword tracker, Full analytics or Silent tracking sets several of these in one press."),
             (
                 "Data & Reset Tools",
                 "Reset all counts for a member, a channel or both, re-analyze a member from scratch, or reset the whole server: its stats and settings, its swear jar, or both.",
             ),
             (
                 "/banner",
-                "Keep the server's Discord banner showing its top members and totals, updated by itself, with a preview. Discord shows banners from Server Boost Level 2, and WordCounter needs Manage Server to change it.",
+                "Updates your server's Discord banner automatically with its top members and totals, with a live preview. Discord requires Server Boost Level 2 for banners, and both you and WordCounter need Manage Server.",
             ),
         ],
     ),
@@ -151,7 +176,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
         "`/analyze_chat` adds messages that weren't counted live. You need the Manage Server permission.",
         [
             (
-                "/analyze_chat single_user <member>",
+                "/analyze_chat single_user <target>",
                 "Counts one member's past messages using Discord's message search. Usually a few minutes.",
             ),
             (
@@ -160,7 +185,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "Nothing counted twice",
-                "Messages sent while tracking was on are already counted, so only older messages and any gaps when tracking was off are added. Each member is analyzed once.",
+                "Messages sent while tracking was on are skipped, so only earlier messages, gaps while tracking was off and older history from channels you added later get counted. Each member is analyzed once.",
             ),
             (
                 "Set keywords first",
@@ -170,7 +195,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
     ),
     (
         "Swear jar",
-        "Every swear costs. Debt is only paid back by not swearing. An admin turns it on in `/swearjar settings`.",
+        "Every swear costs. Debt is only paid back by not swearing. It's off until someone with Manage Server turns it on in `/swearjar settings`.",
         [
             (
                 "How fines work",
@@ -178,7 +203,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "Paying it off",
-                "Only clean streaks pay debt back. Every clean active day (5 or more messages, no swears) pays back one unit, with bonuses at 7 and 30 days. Members who never swear build up a wallet instead.",
+                f"Only clean streaks pay debt back. Every clean active day ({ACTIVE_DAY_MESSAGES} or more messages, no swears) pays back {CLEAN_DAY_CREDIT} unit, but {credit_for(7)} units on day 7 of a streak, {credit_for(30)} units on day 30 and {credit_for(60)} units every {REPEAT_BONUS_EVERY} days after that. Members who never swear build up a wallet instead.",
             ),
             ("Spamming", SPAM_NOTE),
             ("/swearjar wallet [member]", "A member's wallet or debt, clean streak and swears."),
@@ -188,7 +213,10 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
                 "/swearjar settings",
                 "Turn it on, pick money or tokens, set prices, edit the word list, choose channels, roles and a goal. Needs Manage Server.",
             ),
-            ("Past swears", "`/analyze_chat swears` adds past swears to the Swears leaderboard. They aren't fined."),
+            (
+                "/analyze_chat swears",
+                "Adds past swears to the Swears leaderboard. They aren't fined. Needs Manage Server.",
+            ),
             ("Right-click menu", "Right-click a message, then Apps > Swear Jar to see its fine."),
         ],
     ),
@@ -199,7 +227,8 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ("/ad", "Post a card about WordCounter with invite links."),
             (
                 "Website",
-                f"See your stats in every server you share with WordCounter, and manage settings for servers you run: {SITE_URL}",
+                f"Check your stats across every server you share with WordCounter: {SITE_URL}\n"
+                "In servers where you have Manage Server, you also get analytics charts, leaderboards, a web lookup like `/count`, every setting, the swear jar and the server banner.",
             ),
             (
                 "Your data",
@@ -207,7 +236,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "/kept_data",
-                "See, privately, what WordCounter keeps about you even after a deletion request: a server's choice not to count you, which its managers can undo in `/settings`.",
+                "Privately check what WordCounter keeps about you even after a deletion request: any server's choice not to count you (which its managers can undo in `/settings`) and any active past-swears scan that excludes you until it finishes.",
             ),
             (
                 "From the same lab",
@@ -268,42 +297,57 @@ def ad_refusal(interaction: discord.Interaction) -> tuple[str, str] | None:
 
 
 class AdTurn:
-    """A channel's /ad turn, taken by `take_ad_turn`."""
+    """A channel's /ad turn and one of the person's cards, taken by `take_ad_turn`."""
 
-    def __init__(self, bucket: app_commands.Cooldown) -> None:
-        self.bucket = bucket
+    def __init__(self, bucket: app_commands.Cooldown, user_id: int, at: float) -> None:
+        self.bucket, self.user_id, self.at = bucket, user_id, at
         # The start of the minute this turn opened; the next turn taken in the channel opens a new one.
-        self.window = bucket._window
+        self.window = discord_shims.window_start(bucket)
 
     def give_back(self) -> None:
-        """Frees the channel's turn when the card didn't go out, unless a later post has taken a turn since (this try failed after its minute was over), whose minute stands."""
-        if self.bucket._window == self.window:
+        """Refunds the user's `/ad` count if sending failed and frees the channel's cooldown unless a newer post has already started a fresh window."""
+        if discord_shims.window_start(self.bucket) == self.window:
             self.bucket.reset()
+        posts = AD_POSTS.get(self.user_id, [])
+        if self.at in posts:
+            posts.remove(self.at)
+        if not posts:
+            AD_POSTS.pop(self.user_id, None)
 
 
 def take_ad_turn(interaction: discord.Interaction) -> AdTurn:
-    """Takes this channel's /ad turn, to `give_back()` when the card doesn't go out.
+    """Takes this channel's /ad turn and one of the person's cards, to `give_back()` when the card doesn't go out.
 
-    Raises CommandOnCooldown, which Errors.py answers like any command's cooldown, while the channel's minute isn't over. Timed by when Discord made the interaction, as discord.py's cooldown decorator is.
+    Raises CommandOnCooldown, which Errors.py answers like any command's cooldown, while the channel's minute isn't over or the person has had as many posted as AD_PER_PERSON allows, and then takes neither. Timed by when Discord made the interaction, as discord.py's cooldown decorator is.
     """
-    now = interaction.created_at.timestamp()
+    now, user_id = interaction.created_at.timestamp(), interaction.user.id
+    for person, posts in list(AD_POSTS.items()):
+        recent = [at for at in posts if now - at < AD_PER_PERSON.per]
+        if recent:
+            AD_POSTS[person] = recent
+        else:
+            del AD_POSTS[person]
+    mine = AD_POSTS.get(user_id, [])
+    if len(mine) >= AD_PER_PERSON.rate:
+        raise app_commands.CommandOnCooldown(AD_PER_PERSON, min(mine) + AD_PER_PERSON.per - now)
     bucket = AD_COOLDOWNS.get_bucket(interaction, now)
     retry_after = bucket.update_rate_limit(now)
     if retry_after:
         raise app_commands.CommandOnCooldown(bucket, retry_after)
-    return AdTurn(bucket)
+    AD_POSTS[user_id] = [*mine, now]
+    return AdTurn(bucket, user_id, now)
 
 
 def picture_file(picture: Picture) -> discord.File:
     """Builds a new discord.File from cached banner bytes. Make one for each message, because a File is used up once it has been sent."""
     name, filename, _ = picture
-    return discord.File(io.BytesIO(_load_banner_bytes(name)), filename=filename)
+    return cards.picture_file(_load_banner_bytes(name), filename)
 
 
 def gallery(picture: Picture) -> discord.ui.MediaGallery:
     """A media gallery showing the banner attached to the same message, found by its filename."""
     _, filename, description = picture
-    return discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{filename}", description=description))
+    return cards.gallery(filename, description)
 
 
 def link_buttons(
@@ -317,25 +361,57 @@ def link_buttons(
     ]
 
 
-def welcome_page() -> discord.ui.Container:
+def mentions_of(fetched: Iterable[app_commands.AppCommand]) -> dict[str, str]:
+    """Maps each slash command's full name to its clickable Discord mention. Command groups aren't runnable directly, so only leaf commands are included."""
+    mentions = {}
+    waiting: list[app_commands.AppCommand | app_commands.AppCommandGroup] = [
+        command for command in fetched if command.type is discord.AppCommandType.chat_input
+    ]
+    while waiting:
+        command = waiting.pop()
+        inside = [option for option in command.options if isinstance(option, app_commands.AppCommandGroup)]
+        if not inside:
+            mentions[getattr(command, "qualified_name", command.name)] = command.mention
+        waiting.extend(inside)
+    return mentions
+
+
+def clickable(text: str, mentions: dict[str, str]) -> str:
+    """The text with every `/command` in it as its mention. One that has none, and one written with options, stay as they are."""
+    return re.sub(r"`/([^`]+)`", lambda quoted: mentions.get(quoted[1], quoted[0]), text)
+
+
+def clickable_heading(heading: str, mentions: dict[str, str]) -> str:
+    """The heading of a command's part, `/command <option>`, with the command as its mention."""
+    names = [name for name in mentions if f"{heading} ".startswith(f"/{name} ")]
+    if not names:
+        return heading
+    name = max(names, key=len)
+    return mentions[name] + heading[len(name) + 1 :]
+
+
+def welcome_page(mentions: dict[str, str]) -> discord.ui.Container:
     pages = "\n".join(f"{number}. **{title}**" for number, (title, _, _) in enumerate(HELP_PAGES, start=2))
     return discord.ui.Container(
         gallery(HELP_BANNER),
         discord.ui.TextDisplay(f"# Welcome to WordCounter\n{ABOUT_TEXT}"),
         discord.ui.TextDisplay(
             "### Finding your way\n"
-            "- **Flip through** the pages with Previous and Next.\n"
+            "- **Flip through** the pages with Previous and Next, or jump to one with the menu.\n"
             "- **Everything is a slash command:** type `/` and pick WordCounter.\n"
             "- **Right-click menus** count one message or show a member's stats."
         ),
         discord.ui.TextDisplay(
-            "### Good places to start\n"
-            "**For everyone**\n"
-            "- `/leaderboard` to see who talks the most\n"
-            "- `/stats user` for anyone's totals and monthly history\n"
-            "**For server staff**\n"
-            "- `/settings` to choose what gets counted. Nothing is counted until you pick channels or turn on whole server mode.\n"
-            "- `/analyze_chat whole_server` to count messages from before WordCounter joined"
+            clickable(
+                "### Good places to start\n"
+                "**For everyone**\n"
+                "- `/leaderboard` to see who talks the most\n"
+                "- `/stats user` for anyone's totals and monthly history\n"
+                "**With Manage Server**\n"
+                "- `/settings` to choose what gets counted. Nothing is counted until you pick channels or turn on whole server mode.\n"
+                "- `/analyze_chat whole_server` to count messages from before WordCounter joined",
+                mentions,
+            )
         ),
         discord.ui.Separator(),
         discord.ui.TextDisplay(f"### Pages\n{pages}"),
@@ -343,29 +419,52 @@ def welcome_page() -> discord.ui.Container:
     )
 
 
-def help_paginator(bot: commands.Bot, author_id: int) -> ButtonPaginator:
-    pages = [welcome_page()] + [
-        create_v2_container(title=title, description=description, fields=fields, color=BRAND_COLOR)
-        for title, description, fields in HELP_PAGES
-    ]
-    # The paginator draws these link buttons as a row under the page buttons, on every page.
-    paginator = ButtonPaginator(pages, author_id=author_id, custom_buttons=link_buttons(bot))
+class HelpPaginator(ButtonPaginator):
+    """The guide: the welcome page, then one page for each of HELP_PAGES, with a menu that goes straight to any of them and the link buttons under it."""
+
+    def extra_rows(self) -> list[discord.ui.ActionRow]:
+        select = discord.ui.Select(placeholder="Jump to a section")
+        for index, title in enumerate(["Welcome", *(title for title, _, _ in HELP_PAGES)]):
+            select.add_option(label=title, value=str(index), default=index == self.current_page)
+
+        async def on_select(interaction: discord.Interaction) -> None:
+            await self.go_to(interaction, int(select.values[0]))
+
+        select.callback = on_select
+        return [discord.ui.ActionRow(select), *super().extra_rows()]
+
+
+def help_paginator(bot: commands.Bot, author_id: int, mentions: dict[str, str] | None = None) -> HelpPaginator:
+    """The guide as one person opened it, with the commands in `mentions` (`mentions_of`) as mentions."""
+    mentions = mentions or {}
+    pages = [welcome_page(mentions)]
+    for title, description, fields in HELP_PAGES:
+        shown = [(clickable_heading(name, mentions), clickable(text, mentions)) for name, text in fields]
+        pages.append(
+            create_v2_container(
+                title=title, description=clickable(description, mentions), fields=shown, color=BRAND_COLOR
+            )
+        )
+    paginator = HelpPaginator(pages, author_id=author_id, custom_buttons=link_buttons(bot))
     paginator.denied_message = "Only the person who opened this help menu can change pages."
     return paginator
 
 
-def welcome_view(bot: commands.Bot) -> discord.ui.LayoutView:
+def welcome_view(bot: commands.Bot, mentions: dict[str, str]) -> discord.ui.LayoutView:
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(
         discord.ui.Container(
             discord.ui.TextDisplay("## 👋 Thanks for adding WordCounter"),
             gallery(WELCOME_BANNER),
             discord.ui.TextDisplay(
-                f"{ABOUT_TEXT}\n\n"
-                "- **Turn counting on:** nothing is counted until staff pick channels in `/settings`, or turn on whole server mode there.\n"
-                "- **Count the past:** `/analyze_chat whole_server` adds messages sent before WordCounter joined.\n"
-                "- **See who's on top:** `/leaderboard` and `/stats user`, or sign in on the website.\n"
-                "- **Start here:** `/help` explains every command."
+                clickable(
+                    f"{ABOUT_TEXT}\n\n"
+                    f"- **Turn counting on:** nothing is counted until someone with Manage Server picks channels in `/settings` or on the [dashboard]({SITE_URL}/dashboard), or turns on whole server mode there.\n"
+                    "- **Count the past:** `/analyze_chat whole_server` adds messages sent before WordCounter joined.\n"
+                    "- **See who's on top:** `/leaderboard` and `/stats user`, or sign in on the website.\n"
+                    "- **Start here:** `/help` explains every command.",
+                    mentions,
+                )
             ),
             discord.ui.Separator(),
             discord.ui.Section(
@@ -382,13 +481,15 @@ def welcome_view(bot: commands.Bot) -> discord.ui.LayoutView:
 
 
 def welcome_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    """Returns where to post the welcome: the system channel, otherwise the first text channel by position, whichever first gives the bot every permission in WELCOME_NEEDS, otherwise None."""
+    """Picks where to post the welcome card: the system channel first, then the first text channel by position (age-restricted channels last) where WordCounter has every permission in `WELCOME_NEEDS`, or None. Skips obfuscated channels because cached admin permissions falsely report full access there."""
     me = guild.me
     if me is None:
         return None
-    candidates = [guild.system_channel] + sorted(guild.text_channels, key=lambda c: (c.position, c.id))
+    candidates = [guild.system_channel] + sorted(guild.text_channels, key=lambda c: (c.is_nsfw(), c.position, c.id))
     for channel in candidates:
-        if channel is not None and all(getattr(channel.permissions_for(me), name) for name in WELCOME_NEEDS):
+        if channel is None or discord_shims.is_obfuscated_channel(channel):
+            continue
+        if all(getattr(channel.permissions_for(me), name) for name in WELCOME_NEEDS):
             return channel
     return None
 
@@ -415,24 +516,64 @@ class AdvertisementView(discord.ui.LayoutView):
 class HelpCog(commands.Cog, name="Help"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        # When each server got its welcome (`clock`), for WELCOME_COOLDOWN.
+        self._welcomed: dict[int, float] = {}
+        # Each command's mention (`mentions_of`), for the guide and the welcome. Empty until Discord's list has been read once, and then they show plain names.
+        self._mentions: dict[str, str] = {}
+
+    async def cog_load(self) -> None:
+        self.read_mentions.start()
+
+    async def cog_unload(self) -> None:
+        await background.cancel_loop(self.read_mentions)
+
+    @tasks.loop(hours=1)
+    @resilience.keep_running
+    async def read_mentions(self) -> None:
+        """Reads the commands' IDs from Discord by the hour, so /help never waits for them. They change only when a sync adds a command."""
+        self._mentions = mentions_of(await self.bot.tree.fetch_commands())
+
+    @read_mentions.before_loop
+    async def before_read_mentions(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
+        """For a data deletion (`stored_data.delete`): drops when a person had cards posted, or when a server got its welcome."""
+        (AD_POSTS if kind == "user" else self._welcomed).pop(target_id, None)
+
+    def _in_server(self, interaction: discord.Interaction) -> bool:
+        """Whether the command is used in a server WordCounter is really in. A user-installed command in any other server gets a stand-in guild."""
+        return self.bot.get_guild(interaction.guild_id or 0) is not None
+
+    async def _command_channels(self, interaction: discord.Interaction) -> str:
+        """Returns the server's command channels when `/ad` isn't allowed in the current channel (`public_places`), or "" if posting is allowed (or if server rules time out)."""
+        try:
+            rules = await rules_in_time(self.bot, interaction.guild_id)
+        except Exception:
+            return ""
+        return public_places(interaction, rules.settings)
 
     @app_commands.command(
         name="help",
         description="How to use WordCounter",
         extras={
-            "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with for everyone and for server staff. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately. When WordCounter joins a server, it posts a welcome with the same banner in the server's system channel, or the first channel where it can attach a picture, pointing staff to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
+            "details": "Opens WordCounter's interactive guide, starting on a welcome page with a quick overview and starter commands for everyone and for members with Manage Server. Use Previous and Next or the section menu to browse pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and press any command name to use it. Every page includes Add to server, Support server and Website buttons, and only you can flip pages. Set ephemeral to view it privately (replies are already private when the server enforces private lookups unless you turn ephemeral off, or outside command channels). When WordCounter joins a server, it posts a welcome card with its own banner in the system channel, or the first channel where it can post (falling back to an age-restricted channel only if none other works), pointing to /settings and /help alongside Botzilla and its game. Nobody is pinged.",
             "bot_perms": ("Attach Files, for the banner (a private reply is tried without it)"),
         },
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.describe(ephemeral="Only show the help menu to you (default: no)")
-    async def help_command(self, interaction: discord.Interaction, ephemeral: bool = False) -> None:
+    @app_commands.describe(ephemeral="Only show the help menu to you")
+    async def help_command(self, interaction: discord.Interaction, ephemeral: bool | None = None) -> None:
+        why = ""
+        if self._in_server(interaction):
+            ephemeral, why = await reply_privately(self.bot, interaction, ephemeral)
+        ephemeral = bool(ephemeral)
         # can_attach answers the interaction itself when it fails, so it runs before the first reply is sent. Nothing is deferred, so the reply can be private. A private reply isn't checked first: it is tried, and only Discord refusing it (403) gets the same explanation, so a channel where WordCounter can't post files doesn't turn away a guide only the user sees.
         if not ephemeral and not await can_attach(interaction, "Can't show the help here"):
             return
         try:
-            await help_paginator(self.bot, interaction.user.id).start(
+            await help_paginator(self.bot, interaction.user.id, self._mentions).start(
                 interaction,
                 ephemeral=ephemeral,
                 file=picture_file(HELP_BANNER),
@@ -444,6 +585,8 @@ class HelpCog(commands.Cog, name="Help"):
             await interaction.response.send_message(
                 view=error_view(ATTACH_FILES_NEEDED, title="Can't show the help here"), ephemeral=True
             )
+            return
+        await explain_private(interaction, why)
 
     @app_commands.command(
         name="ad",
@@ -461,29 +604,29 @@ class HelpCog(commands.Cog, name="Help"):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def ad_command(self, interaction: discord.Interaction) -> None:
+        channel = interaction.channel
+        # Only a server WordCounter is in has a channel it can post in on its own; in a DM, a group DM or another server the card is the user's own reply, which Discord's own rules govern.
+        if not self._in_server(interaction):
+            await self._ad_as_reply(interaction)
+            return
+        if isinstance(channel, discord.abc.Messageable):
+            refusal = ad_refusal(interaction)
+        else:
+            refusal = "Can't post the card here", "WordCounter can't tell which channel this is. Try another one."
+        if refusal is not None:
+            await send_ephemeral(interaction, error_view(refusal[1], title=refusal[0]))
+            return
         if not await can_attach(interaction, "Can't post the card here"):
             return
-        channel = interaction.channel
-        # Only a server WordCounter is really in has a channel it can post in on its own (a user-installed command in another server gets a stand-in guild); in a DM, a group DM or such a server the card is the user's own reply, which Discord's own rules govern.
-        if not (
-            self.bot.get_guild(interaction.guild_id or 0) is not None and isinstance(channel, discord.abc.Messageable)
-        ):
-            turn = take_ad_turn(interaction)
-            posted = False
-            try:
-                await interaction.response.send_message(
-                    view=AdvertisementView(self.bot),
-                    file=picture_file(AD_POSTER),
-                    allowed_mentions=NO_PINGS,
-                )
-                posted = True
-            finally:
-                if not posted:
-                    turn.give_back()
-            return
-        refusal = ad_refusal(interaction)
-        if refusal is not None:
-            await interaction.response.send_message(view=error_view(refusal[1], title=refusal[0]), ephemeral=True)
+        places = await self._command_channels(interaction)
+        if places:
+            await send_ephemeral(
+                interaction,
+                error_view(
+                    f"This server keeps WordCounter's public posts in {places}. Use `/ad` there.",
+                    title="Can't post the card here",
+                ),
+            )
             return
         turn = take_ad_turn(interaction)
         posted = False
@@ -495,43 +638,72 @@ class HelpCog(commands.Cog, name="Help"):
                     view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS
                 )
             except discord.Forbidden:
-                await interaction.followup.send(
-                    view=error_view(
+                await send_ephemeral(
+                    interaction,
+                    error_view(
                         "WordCounter doesn't have permission to post in this channel.", title="Missing permission"
                     ),
-                    ephemeral=True,
                 )
                 return
-            except discord.HTTPException:
-                log.warning("Could not post the ad in %s", interaction.channel_id, exc_info=True)
-                await interaction.followup.send(
-                    view=error_view(
-                        "Discord didn't take the post. Try again in a moment.", title="Couldn't post the ad"
-                    ),
-                    ephemeral=True,
+            except DISCORD_REST_ERRORS as error:
+                log.warning("Could not post the ad in %s: %s", interaction.channel_id, describe(error))
+                # Without an answer, the card may be up all the same.
+                reason = (
+                    "Discord didn't take the post. Try again in a moment."
+                    if isinstance(error, discord.HTTPException)
+                    else "Discord didn't answer. If the card isn't in the channel, try again in a moment."
                 )
+                await send_ephemeral(interaction, error_view(reason, title="Couldn't post the ad"))
                 return
             posted = True
         finally:
             if not posted:
                 turn.give_back()
-        await interaction.followup.send(
-            view=create_v2_view("Ad posted", f"Posted in <#{interaction.channel_id}>.", color=SUCCESS_COLOR),
-            ephemeral=True,
+        await send_ephemeral(
+            interaction,
+            create_v2_view("Ad posted", f"Posted in <#{interaction.channel_id}>.", color=SUCCESS_COLOR),
         )
+
+    async def _ad_as_reply(self, interaction: discord.Interaction) -> None:
+        """/ad where WordCounter can't post by itself: the card is the user's own reply, with the user's own permissions."""
+        if not interaction.app_permissions.attach_files:
+            where = "in this channel " if interaction.guild_id else ""
+            await send_ephemeral(
+                interaction,
+                error_view(f"You need **Attach Files** {where}to post the card.", title="Can't post the card here"),
+            )
+            return
+        turn = take_ad_turn(interaction)
+        posted = False
+        try:
+            await interaction.response.send_message(
+                view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS
+            )
+            posted = True
+        finally:
+            if not posted:
+                turn.give_back()
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
-        channel = welcome_channel(guild)
-        if channel is None:
+        if guild.id in self.bot.blacklisted:
             return
+        now = clock()
+        self._welcomed = {server: at for server, at in self._welcomed.items() if now - at < WELCOME_COOLDOWN}
+        channel = welcome_channel(guild)
+        if channel is None or guild.id in self._welcomed:
+            return
+        self._welcomed[guild.id] = now
         try:
             await channel.send(
-                view=welcome_view(self.bot), file=picture_file(WELCOME_BANNER), allowed_mentions=NO_PINGS
+                view=welcome_view(self.bot, self._mentions),
+                file=picture_file(WELCOME_BANNER),
+                allowed_mentions=NO_PINGS,
             )
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS as error:
             # A failed post is only logged: the welcome is optional, and the permission check above can already be out of date.
-            log.info("Could not post the welcome in %s", guild.id, exc_info=True)
+            self._welcomed.pop(guild.id, None)
+            log.info("Could not post the welcome in %s: %s", guild.id, describe(error))
 
 
 async def setup(bot: commands.Bot) -> None:

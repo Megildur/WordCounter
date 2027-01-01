@@ -1,15 +1,17 @@
-"""GET /health through the real website app and its middleware: 200 only when the bot is ready and the database answers, 503 "draining" without asking the database while the bot shuts down, 503 when the bot is still starting, the database raises or the check runs out of time; concurrent requests share one query and an answer is kept CACHE_SECONDS; no-store, never compressed, the zero-JS CSP and the other security headers; no pool yet answers 503 without opening one; exempt from the per-address limit and the alternate-host redirect by its exact path only, with the origin secret still checked; nothing but the three fields; and it isn't in the sitemap.
+"""GET /health through the real website app and its middleware: 200 only when the bot is ready and the database answers, 503 "draining" without asking the database while the bot shuts down, 503 when the bot is still starting or has lost its connection to Discord, the database raises or the check runs out of time; concurrent requests share one query and an answer is kept CACHE_SECONDS; no-store, never compressed, the zero-JS CSP and the other security headers; no pool yet answers 503 without opening one; exempt from the per-address limit and the alternate-host redirect by its exact path only, with the origin secret still checked; nothing but the three fields; and it isn't in the sitemap.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_health_check.py
 """
 
 import asyncio
+import logging
 import os
 import sys
 import types
 from unittest import mock
 
+import discord
 from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, os.getcwd())
@@ -87,7 +89,107 @@ def make_bot(ready=True):
     )
     bot.ready = ready
     bot.is_ready = lambda: bot.ready
+    bot.ws = types.SimpleNamespace(open=True)
+    bot._connection = types.SimpleNamespace(_ready_task=None)
     return bot
+
+
+class Lines(logging.Handler):
+    """Keeps the health check's own log lines while it is attached."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append((record.levelname, record.getMessage(), record.exc_info is not None))
+
+    def __enter__(self):
+        health.log.addHandler(self)
+        self.level = health.log.level
+        health.log.setLevel(logging.INFO)
+        return self
+
+    def __exit__(self, *_):
+        health.log.removeHandler(self)
+        health.log.setLevel(self.level)
+
+
+async def gateway():
+    """Whether the bot counts as connected, asked of discord.py's own client: is_ready() stays True through all of this."""
+    client = discord.Client(intents=discord.Intents.none())
+    check(not health.connected(client), "a client that never logged in isn't connected")
+    client._ready = asyncio.Event()
+    client._ready.set()
+    check(client.is_ready() and not health.connected(client), "nor is one without a gateway connection")
+    socket = types.SimpleNamespace(closed=False, close=mock.AsyncMock())
+    client.ws = discord.gateway.DiscordWebSocket(socket, loop=asyncio.get_running_loop())
+    check(health.connected(client), "one whose connection is open and whose servers are loaded is")
+    socket.closed = True
+    check(client.is_ready() and not health.connected(client), "one whose connection closed isn't")
+    socket.closed = False
+    client._connection._ready_task = object()
+    check(client.is_ready() and not health.connected(client), "one that is loading its servers again isn't")
+    client._connection._ready_task = None
+    await client.close()
+    check(not health.connected(client), "nor is a closed one")
+    check(not health.connected(None), "nor is no bot at all")
+
+
+async def one_check():
+    """The database check is shared: whoever hangs up, one query is sent, and the log says when the answer changes."""
+    bot = make_bot()
+    probe = health.HealthCheck()
+    bot.db.delay = 0.2
+    first = asyncio.create_task(probe.database_ok(bot))
+    others = [asyncio.create_task(probe.database_ok(bot)) for _ in range(3)]
+    await asyncio.sleep(0.05)
+    first.cancel()
+    answers = await asyncio.gather(first, *others, return_exceptions=True)
+    check(
+        isinstance(answers[0], asyncio.CancelledError) and answers[1:] == [True] * 3 and len(bot.db.queries) == 1,
+        f"a caller that hangs up doesn't restart the check for the others ({answers}, {len(bot.db.queries)} queries)",
+    )
+    probe = health.HealthCheck()
+    bot.db.queries.clear()
+    alone = asyncio.create_task(probe.database_ok(bot))
+    await asyncio.sleep(0.05)
+    alone.cancel()
+    await asyncio.sleep(0.3)
+    check(
+        await probe.database_ok(bot) and len(bot.db.queries) == 1,
+        f"one that hung up alone still leaves its answer for the next ({len(bot.db.queries)} queries)",
+    )
+    bot.db.delay = 0.0
+
+    probe = health.HealthCheck()
+    with Lines() as log, mock.patch.object(health, "CACHE_SECONDS", 0.0):
+        bot.db.waiting_at_start = True
+        await probe.database_ok(bot)
+        bot.db.waiting_at_start = False
+        await probe.database_ok(bot)
+        quiet = list(log.lines)
+        bot.db.fail = True
+        await probe.database_ok(bot)
+        await probe.database_ok(bot)
+        bot.db.fail = False
+        await probe.database_ok(bot)
+        await probe.database_ok(bot)
+    check(quiet == [], f"a database that isn't ready yet at the start isn't logged ({quiet})")
+    check(
+        [(level, traceback) for level, _, traceback in log.lines] == [("WARNING", True), ("INFO", False)],
+        f"an outage is one warning, with the error for the outage filter, and one line when it is over ({log.lines})",
+    )
+
+    app = wc_web.create_app(bot)
+    bot.db.delay = 5.0
+    async with TestClient(TestServer(app)) as client:
+        asking = asyncio.create_task(client.get("/health"))
+        await asyncio.sleep(0.05)
+        asking.cancel()
+        running = app[health.HEALTH]._check
+    await asyncio.sleep(0)
+    check(running is not None and running.cancelled(), "a check still under way ends with the website")
 
 
 async def get(client, path="/health"):
@@ -174,6 +276,17 @@ async def main():
         )
         bot.db.fail = False
 
+        # The start is still waiting for the database, with a pool already there: 503, and nothing is sent.
+        app[health.HEALTH]._checked_at = None
+        bot.db.waiting_at_start = True
+        bot.db.queries.clear()
+        response, body = await get(client)
+        check(
+            response.status == 503 and body["database"] == "error" and bot.db.queries == [],
+            f"the start is still waiting for the database: 503 without a query ({response.status} {body} {bot.db.queries})",
+        )
+        bot.db.waiting_at_start = False
+
         # The check runs out of time: 503 after DATABASE_SECONDS, not the whole wait.
         app[health.HEALTH]._checked_at = None
         bot.db.delay = 2.0
@@ -228,7 +341,7 @@ async def main():
             core.PAGE_LIMIT.hits.clear()
             for _ in range(core.PAGE_LIMIT.limit + 5):
                 core.PAGE_LIMIT.wait("8.8.8.8")
-            limited_req = types.SimpleNamespace(path="/health", remote="8.8.8.8", headers={})
+            limited_req = types.SimpleNamespace(method="GET", path="/health", remote="8.8.8.8", headers={})
             try:
                 core.limit_by_address(limited_req)
                 bypassed_limit = True
@@ -238,7 +351,7 @@ async def main():
             near_misses_limited = []
             for near in ("/healthz", "/health/x", "/Health"):
                 try:
-                    core.limit_by_address(types.SimpleNamespace(path=near, remote="8.8.8.8", headers={}))
+                    core.limit_by_address(types.SimpleNamespace(method="GET", path=near, remote="8.8.8.8", headers={}))
                     near_misses_limited.append(False)
                 except core.web.HTTPTooManyRequests:
                     near_misses_limited.append(True)
@@ -276,6 +389,19 @@ async def main():
         check("/health" not in text, "it isn't in the sitemap")
         head = await client.head("/health")
         check(head.status == 200, "HEAD /health answers too")
+        response, _ = await get(client)
+        check(
+            response.status == 200 and response.headers.get("X-Robots-Tag") == core.NO_ROBOTS,
+            f"a search engine is told not to list it ({response.headers.get('X-Robots-Tag')})",
+        )
+        bot.ws.open = False
+        response, body = await get(client)
+        check(
+            response.status == 503 and body == {"status": "degraded", "discord": "starting", "database": "ok"},
+            f"Discord's connection lost after the bot was ready: 503 ({response.status} {body})",
+        )
+    await gateway()
+    await one_check()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

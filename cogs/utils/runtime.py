@@ -33,19 +33,23 @@ def loop_factory(platform: str | None = None) -> Callable[[], asyncio.AbstractEv
 
 
 def run_bot(bot: Any, token: str) -> None:
-    """Starts the bot and runs it until it is closed, on the loop `loop_factory` picks. The login is tried again while Discord can't be reached, and a wrong token ends the run (resilience.start_with_retry). Off Windows, SIGTERM (what a host sends to stop a process) and SIGINT (Ctrl+C, or a panel's stop) set `bot.stopping` and cancel the run, so a start that is waiting for the internet or the database stops at once and `async with bot` closes the bot, saving what it holds in memory instead of dying mid-write. On Windows, Ctrl+C ends it the same way through KeyboardInterrupt."""
+    """Starts and runs the bot on the loop chosen by `loop_factory`, retrying login outages via `resilience.start_with_retry` (invalid tokens exit immediately).
+
+    On POSIX hosts, SIGTERM and SIGINT set `bot.stopping` and cancel the run so startup waits abort cleanly and `async with bot` flushes state; signals arriving after shutdown has already started are ignored, and fatal errors still propagate. On Windows (development only), Ctrl+C triggers KeyboardInterrupt, which still runs `async with bot` on the first press but interrupts an active shutdown on a second press.
+    """
     factory = loop_factory()
+    stop = bot.stopping = asyncio.Event()
 
     async def runner() -> None:
-        stop = bot.stopping = asyncio.Event()
         if sys.platform != "win32":
             main = asyncio.current_task()
 
             def _stop() -> None:
-                # Only the first signal acts: a second one while `async with bot` is closing must not cancel the final flush or pool drain.
+                # Only the first signal acts, and none cancels a close that has begun (a bot that failed closes by itself), because that would cut off the final flush and the pool drain.
                 if not stop.is_set():
                     stop.set()
-                    main.cancel()
+                    if not getattr(bot, "_shutting_down", False):
+                        main.cancel()
 
             loop = asyncio.get_running_loop()
             loop.add_signal_handler(signal.SIGTERM, _stop)
@@ -56,9 +60,13 @@ def run_bot(bot: Any, token: str) -> None:
     log.info("Start-up: running on %s", "uvloop" if factory is not None else "asyncio's own event loop")
     try:
         asyncio.run(runner(), loop_factory=factory)
-    except KeyboardInterrupt, asyncio.CancelledError:
-        # asyncio.run has cancelled what was left and closed the loop, and `async with bot` closed the bot.
+    except KeyboardInterrupt:
+        # asyncio.run has cancelled what was left, a close that was still under way included, and closed the loop.
         return
+    except asyncio.CancelledError:
+        # The signal's own cancel is a clean stop too; any other is a fault, and has to reach the host as one.
+        if not stop.is_set():
+            raise
 
 
 def build_ssl_context(mode: str, ca_path: str = "") -> ssl.SSLContext | None:

@@ -1,16 +1,23 @@
 """What a server counts and how: its counting settings, its keyword rules, and the one measurer that turns a message into counts by them.
 
-Pure, with no Discord objects and no database, so the live counter, `/analyze_chat`, `/settings`, the website and the checks all read and apply the same rules. The settings are stored in `guild_settings` and the keyword rules in `keyword` with its lists (database.py). A server with no row gets the defaults, which are exactly what WordCounter counted before these settings existed, so existing servers count the same until their staff change something.
+Pure, with no Discord objects and no database, so the live counter, `/analyze_chat`, `/settings`, the website and the checks all read and apply the same rules. The settings are stored in `guild_settings` and the keyword rules in `keyword` with its lists (database.py). A server with no row gets the defaults, which count the things WordCounter counted before these settings existed, so a server's staff only have to set what they want different.
 """
 
 from __future__ import annotations
+import logging
 import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field, fields, replace
-from functools import lru_cache
-from typing import Any
-from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta, UTC
+from functools import cached_property, lru_cache
+from typing import Any, NamedTuple
+from collections.abc import Collection, Iterable, Mapping
 
-from cogs.utils.counting import CUSTOM_EMOJI_PATTERN, LINK_PREFIXES, MessageStats, UNICODE_EMOJI_PATTERN
+from cogs.utils.counting import NOTHING, MessageStats
+from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN, count_emojis, is_emoji, qualify_emoji
+
+log = logging.getLogger(__name__)
 
 # The time frames a lookup can ask for, in the order menus list them, with their labels.
 TIMEFRAMES: dict[str, str] = {
@@ -55,7 +62,7 @@ UPDATE_NOTE = (
     "### WordCounter has changed a lot\n"
     "This update adds counting rules (what's counted, how words are counted, whose messages and where), keyword rules with alerts, quick setups, a time zone, command channels, and counts for Today and the last 7 and 30 days.\n\n"
     "Your tracked channels, keywords, counts and swear jar carried over, and everything counts the way it did until you change a setting. You don't have to do anything.\n\n"
-    "**Optional, for the fullest numbers:** open **Data & resets** in `/settings`, press **Allow re-analysis for everyone**, then run `/analyze_chat whole_server`. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first. When that run finishes, this note hides itself for everyone."
+    "**Optional, for the fullest numbers:** open **Data & Reset Tools** in `/settings`, press **Allow re-analysis for everyone**, then run `/analyze_chat whole_server`. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first. When that run finishes, this note hides itself for everyone."
 )
 
 
@@ -144,8 +151,15 @@ SETTINGS: tuple[Setting, ...] = (
         "who",
         max_length=40,
     ),
+    # These two say what happens to a message later, not what it counted for, so neither moves `rules_at`: messages from before the change are followed too.
     Setting(
-        "follow_edits", "bool", True, "Follow edits", "When a message is edited, its counts change to match.", "edits"
+        "follow_edits",
+        "bool",
+        True,
+        "Follow edits",
+        "When a message is edited, its counts change to match.",
+        "edits",
+        counting=False,
     ),
     Setting(
         "follow_deletes",
@@ -154,13 +168,14 @@ SETTINGS: tuple[Setting, ...] = (
         "Follow deletes",
         "When a message is deleted, its counts are taken back out.",
         "edits",
+        counting=False,
     ),
     Setting(
         "private_replies",
         "bool",
         False,
         "Private replies",
-        "Lookups answer only the person who asked. Anyone can still share by turning `private` off on a command.",
+        "Lookups and `/help` answer only the person who asked. Anyone can still share by turning `private` off on a command (`ephemeral` on `/help`), but not an answer about a channel that isn't open to everyone.",
         "display",
         counting=False,
     ),
@@ -208,7 +223,7 @@ SETTINGS: tuple[Setting, ...] = (
         "bool",
         True,
         "Share this server's numbers",
-        "Add this server's counts to the global numbers (WordCounter's totals and global lookups). Only totals are shared, never names, and a word needs at least five servers before its global count is shown.",
+        "Add this server's counts to the global numbers (WordCounter's totals and global lookups). Only totals are shared, never names. Except for words and messages, a number is shown only once at least five servers have counted it, and rounded until 20 have.",
         "global",
         counting=False,
     ),
@@ -227,7 +242,7 @@ SETTINGS: tuple[Setting, ...] = (
         "bool",
         True,
         "Muted members",
-        "Time counts while someone is muted, by themselves or by staff, as long as they can still hear the call.",
+        "Time counts while someone is muted, by themselves or by staff, as long as they can still hear the call. A stage's audience counts as muted.",
         "voice",
         counting=False,
     ),
@@ -265,6 +280,8 @@ CHANNEL_MODES: dict[str, str] = {
     "exclude": "Wherever the server counts, except the channels picked",
     "everywhere": "Every channel, even ones the server doesn't count",
 }
+# The ones that go by the channels picked for the keyword.
+LISTED_CHANNEL_MODES = ("only", "exclude")
 # Whose messages a keyword counts.
 PEOPLE_MODES: dict[str, str] = {
     "everyone": "Everyone",
@@ -277,18 +294,29 @@ ALERT_MODES: dict[str, str] = {
     "milestone": "Post when the server total reaches a milestone",
     "every": "Reply every time (with a cooldown)",
 }
-# The most `*` a pattern may hold, so no pattern can make matching slow.
+# The most `*` a pattern may hold.
 MAX_WILDCARDS = 3
-# What one `*` may stand for: up to this many letters, digits or underscores.
-WILDCARD_SPAN = 32
+# The most `?`.
+MAX_SINGLE_WILDCARDS = 16
+# What one `*` may stand for: up to this many letters, digits or underscores, more than any real word has.
+WILDCARD_SPAN = 100
 # A milestone step and a reply cooldown, at the least and the most.
 ALERT_STEP_RANGE = (1, 1_000_000)
 ALERT_COOLDOWN_RANGE = (0, 86_400)
 # Keyword lists picked in one rule: channels, roles, members.
 MAX_RULE_TARGETS = 25
 
-CODE_PATTERN = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
-MENTION_PATTERN = re.compile(r"^(?:<@!?\d+>|<@&\d+>|<#\d+>|@everyone|@here)$")
+BACKTICKS_PATTERN = re.compile(r"`+")
+# A web address, which needs something after the slashes, and the start of the address in `[text](address)`.
+LINK_PATTERN = re.compile(r"https?://[\w\[]", re.IGNORECASE)
+NAMED_LINK_PATTERN = re.compile(r"\]\(<?https?://[\w\[]", re.IGNORECASE)
+COMMAND_MENTION_PATTERN = re.compile(r"</[-\w]{1,32}(?: [-\w]{1,32}){0,2}:[0-9]+>")
+# A mention of a member, a role, a channel, a command (its spaces taken out) or one of the server's own pages, and the two that ping everybody.
+MENTION_PATTERN = re.compile(r"<(?:@[!&]?[0-9]+|#[0-9]+|/[-\w]{1,96}:[0-9]+|id:[a-z-]+)>|@everyone|@here")
+
+
+# A whole number in plain digits: int() also reads "1_0" and the digits of other scripts. No setting needs more than six.
+WHOLE_NUMBER_PATTERN = re.compile(r"[+-]?[0-9]{1,6}")
 
 
 def setting_value(setting: Setting, raw: Any) -> Any:
@@ -300,25 +328,36 @@ def setting_value(setting: Setting, raw: Any) -> Any:
                 return True
             if lowered in ("0", "false", "off", "no", ""):
                 return False
-            raise ValueError(f"{setting.label} must be on or off.")
-        return bool(raw)
+        elif isinstance(raw, int) and raw in (0, 1):
+            return bool(raw)
+        raise ValueError(f"{setting.label} must be on or off.")
     if setting.kind == "int":
-        try:
-            number = int(str(raw).strip())
-        except TypeError, ValueError:
-            raise ValueError(f"{setting.label} must be a whole number.") from None
+        digits = str(raw).strip()
+        if not WHOLE_NUMBER_PATTERN.fullmatch(digits):
+            raise ValueError(f"{setting.label} must be a whole number.")
+        number = int(digits)
         if not setting.low <= number <= setting.high:
-            raise ValueError(f"{setting.label} must be between {setting.low} and {setting.high}.")
+            # A time zone is kept in minutes, which nobody types.
+            written = format_utc_offset if setting.name == "utc_offset" else str
+            raise ValueError(f"{setting.label} must be between {written(setting.low)} and {written(setting.high)}.")
         return number
     if setting.kind == "choice":
         value = str(raw).strip()
         if value not in dict(setting.choices):
             raise ValueError(f"{setting.label} isn't one of the choices.")
         return value
-    text = " ".join(str(raw or "").split())
-    if len(text) > setting.max_length:
-        raise ValueError(f"{setting.label} can be at most {setting.max_length} characters.")
-    return text
+    if setting.kind == "text" and isinstance(raw, str):
+        text = " ".join(raw.split())
+        if len(text) > setting.max_length:
+            raise ValueError(f"{setting.label} can be at most {setting.max_length} characters.")
+        return text
+    raise ValueError(f"{setting.label} can't be read.")
+
+
+@lru_cache(maxsize=1024)
+def _split_prefixes(text: str) -> tuple[str, ...]:
+    """The prefixes in an `ignore_prefixes` setting, kept because every message asks."""
+    return tuple(text.split())
 
 
 @dataclass(frozen=True)
@@ -382,14 +421,12 @@ class GuildRules:
                     values[setting.name] = setting_value(setting, row[setting.name])
                 except ValueError:
                     pass
-        rules_at = int(row.get("rules_at") or 0) if row is not None else 0
-        notice = str(row.get(UPDATE_NOTICE) or "0") if row is not None else "0"
-        update_notice = notice.isdigit() and notice != "0"
+        notice = stored_number((row or {}).get(UPDATE_NOTICE)) or 0
         return cls(
             **values,
-            rules_at=rules_at,
-            update_notice=update_notice,
-            update_notice_reset=int(notice) if update_notice and notice != "1" else 0,
+            rules_at=stored_number((row or {}).get("rules_at")) or 0,
+            update_notice=notice > 0,
+            update_notice_reset=notice if notice > 1 else 0,
             ignored_roles=frozenset(ignored_roles),
             ignored_users=frozenset(ignored_users),
             command_channels=frozenset(command_channels),
@@ -400,7 +437,16 @@ class GuildRules:
         return {setting.name: getattr(self, setting.name) for setting in SETTINGS}
 
     def prefixes(self) -> tuple[str, ...]:
-        return tuple(part for part in self.ignore_prefixes.split() if part)
+        return _split_prefixes(self.ignore_prefixes)
+
+    def counts_kind(self, kind: str) -> bool:
+        """Whether messages in this kind of place (`Place.kind`) are counted."""
+        off = {
+            "thread": not self.count_threads,
+            "forum_post": not self.count_forums,
+            "voice": not self.count_voice_chats,
+        }
+        return not off.get(kind, False)
 
     def counts_only_keywords(self) -> bool:
         """Whether the server counts its keywords and nothing else, as the Keyword tracker quick setup leaves it."""
@@ -417,7 +463,7 @@ class GuildRules:
         )
 
     def counts_anything(self) -> bool:
-        """Whether any metric or keyword can still be counted at all."""
+        """Whether any metric or keyword in messages can still be counted at all. Voice time (`track_voice`) isn't in messages, so it doesn't matter here."""
         return any(
             (
                 self.track_words,
@@ -434,7 +480,7 @@ class GuildRules:
 
 @dataclass(frozen=True)
 class KeywordRule:
-    """One tracked keyword and how it is counted. A keyword stored before these rules existed reads with the defaults, which match it the way WordCounter always did: the whole word, any case, every time it is said, wherever the server counts, silently."""
+    """One tracked keyword and how it is counted. A keyword stored before these rules existed reads with the defaults, which are how every keyword was counted then: the whole word, any case, every time it is said, wherever the server counts, silently."""
 
     keyword: str
     match_mode: str = "word"
@@ -449,17 +495,37 @@ class KeywordRule:
     alert_reaction: str = ""
     # The snowflake of the moment the keyword was added or its matching changed; 0 for a keyword from before rules were kept.
     rules_at: int = 0
+    # The snowflake of the moment the keyword was added; 0 when it had counts from before that, or was added before this was kept, so nobody can say which messages it was counted in. Saving a rule never changes it.
+    added_at: int = 0
     channels: frozenset[int] = frozenset()
     roles: frozenset[int] = frozenset()
     users: frozenset[int] = frozenset()
 
-    def pattern(self) -> re.Pattern[str]:
-        return keyword_pattern(self.keyword, self.match_mode, self.case_sensitive)
+    def pattern(self, marked: bool = False) -> re.Pattern[str]:
+        return keyword_pattern(self.keyword, self.match_mode, self.case_sensitive, marked)
 
-    def count(self, text: str, lowered: str) -> int:
-        """How many times the keyword is in the text (`lowered` is the same text lowercased, done once per message), as this rule counts it."""
-        hits = len(self.pattern().findall(text if self.case_sensitive else lowered))
-        return min(hits, 1) if self.once_per_message else hits
+    @cached_property
+    def sought(self) -> tuple[str, bool]:
+        """(text that has to be in a message for the keyword to be, whether the keyword is that text as one whole word). Kept with the rule, so most keywords never need their pattern."""
+        text = plain(self.keyword) if self.case_sensitive else folded(self.keyword)
+        if self.match_mode == "wildcard":
+            return max(re.split(r"[*?]+", text), key=len), False
+        # A word with an underscore of its own at an end goes by its pattern, because `Said` counts words without the underscores around them too.
+        return text, self.match_mode == "word" and WORD.fullmatch(text) is not None and text == text.strip("_")
+
+    def count(self, said: Said) -> int:
+        """How many times the keyword is in the message, as this rule counts it."""
+        text, words, marked = said.spelled(self.case_sensitive)
+        needle, whole_word = self.sought
+        if whole_word:
+            hits = words.get(needle, 0)
+            return min(hits, 1) if self.once_per_message else hits
+        if needle not in text:
+            return 0
+        pattern = self.pattern(marked)
+        if self.once_per_message:
+            return 0 if pattern.search(text) is None else 1
+        return len(pattern.findall(text))
 
     def in_scope(self, place: Place) -> bool:
         if self.channel_mode == "everywhere":
@@ -480,34 +546,140 @@ class KeywordRule:
 def validate_keyword_rule(rule: KeywordRule) -> list[str]:
     """Returns what is wrong with a rule, one sentence each, or an empty list."""
     problems: list[str] = []
-    if rule.match_mode not in MATCH_MODES:
+    if is_blank(rule.keyword):
+        problems.append("A keyword needs at least one letter or sign.")
+    elif len(rule.keyword) > KEYWORD_LIMIT:
+        problems.append(f"A keyword can be at most {KEYWORD_LIMIT} characters long.")
+    elif rule.match_mode not in MATCH_MODES:
         problems.append("Pick how the keyword matches.")
     elif rule.match_mode == "wildcard":
         if rule.keyword.count("*") > MAX_WILDCARDS:
             problems.append(f"A pattern can have at most {MAX_WILDCARDS} `*`.")
-        if not rule.keyword.strip("*?"):
+        if rule.keyword.count("?") > MAX_SINGLE_WILDCARDS:
+            problems.append(f"A pattern can have at most {MAX_SINGLE_WILDCARDS} `?`.")
+        if only_wildcards(rule.keyword):
             problems.append("A pattern needs at least one letter that isn't `*` or `?`.")
     if rule.channel_mode not in CHANNEL_MODES:
         problems.append("Pick where the keyword is counted.")
-    elif rule.channel_mode == "only" and not rule.channels:
-        problems.append("Pick at least one channel or category for 'Only in the channels picked'.")
+    elif rule.channel_mode in LISTED_CHANNEL_MODES and not rule.channels:
+        problems.append(f"Pick at least one channel or category for “{CHANNEL_MODES[rule.channel_mode]}”.")
     if rule.people_mode not in PEOPLE_MODES:
         problems.append("Pick whose messages count.")
     elif rule.people_mode != "everyone" and not (rule.roles or rule.users):
         problems.append("Pick at least one role or member, or count everyone.")
     if rule.alert_mode not in ALERT_MODES:
         problems.append("Pick what happens when the keyword is said.")
-    if not ALERT_STEP_RANGE[0] <= rule.alert_step <= ALERT_STEP_RANGE[1]:
+    # True and False are numbers to Python, and would be stored as 1 and 0.
+    if type(rule.alert_step) is not int or not ALERT_STEP_RANGE[0] <= rule.alert_step <= ALERT_STEP_RANGE[1]:
         problems.append(f"The milestone must be between {ALERT_STEP_RANGE[0]:,} and {ALERT_STEP_RANGE[1]:,}.")
-    if not ALERT_COOLDOWN_RANGE[0] <= rule.alert_cooldown <= ALERT_COOLDOWN_RANGE[1]:
+    if (
+        type(rule.alert_cooldown) is not int
+        or not ALERT_COOLDOWN_RANGE[0] <= rule.alert_cooldown <= ALERT_COOLDOWN_RANGE[1]
+    ):
         problems.append(
             f"The cooldown must be between {ALERT_COOLDOWN_RANGE[0]} and {ALERT_COOLDOWN_RANGE[1]:,} seconds."
         )
-    if len(rule.alert_reaction) > 64:
-        problems.append("The reaction must be one emoji.")
+    if rule.alert_reaction and not is_emoji(rule.alert_reaction):
+        # Discord would refuse it for every message that says the keyword.
+        problems.append("The reaction must be one emoji, or empty for none.")
     if max(len(rule.channels), len(rule.roles), len(rule.users)) > MAX_RULE_TARGETS:
         problems.append(f"Pick at most {MAX_RULE_TARGETS} channels, roles and members each.")
+    if not are_ids((*rule.channels, *rule.roles, *rule.users)) or not (
+        rule.alert_channel_id == 0 or are_ids((rule.alert_channel_id,))
+    ):
+        problems.append("One of the channels, roles or members picked doesn't exist. Pick again.")
     return problems
+
+
+def is_blank(keyword: str) -> bool:
+    """Whether a keyword has nothing anyone could see."""
+    return not folded(keyword).strip()
+
+
+def only_wildcards(keyword: str) -> bool:
+    """Whether a pattern has nothing but `*`, `?` and spaces, and would count nearly every word anybody writes."""
+    return is_blank(keyword.replace("*", " ").replace("?", " "))
+
+
+def are_ids(values: Iterable[Any]) -> bool:
+    """Whether every value can be a Discord ID, and fits the tables' BIGINT columns."""
+    return all(type(value) is int and 0 < value < 2**63 for value in values)
+
+
+def without_unused_lists(rule: KeywordRule) -> KeywordRule:
+    """Returns a copy with channel, role and member lists cleared when the rule's current modes don't use them, preventing stale lists from reappearing under a flipped mode later."""
+    if rule.channel_mode not in LISTED_CHANNEL_MODES and rule.channels:
+        rule = replace(rule, channels=frozenset())
+    if rule.people_mode == "everyone" and (rule.roles or rule.users):
+        rule = replace(rule, roles=frozenset(), users=frozenset())
+    return rule
+
+
+# The settings that are lists of IDs, and what each holds.
+SETTING_LISTS: dict[str, str] = {
+    "ignored_roles": "roles to ignore",
+    "ignored_users": "members to ignore",
+    "command_channels": "command channels",
+}
+
+
+# Why the server's @everyone role, which has the server's own ID and is on every member, is refused where roles are picked. A list saved with it by an older version can still be changed, and it can be taken off.
+EVERYONE_IGNORED = "@everyone is every member, so ignoring it would count nobody. Nothing was changed. To stop counting, turn tracking off instead."
+EVERYONE_PICKED = "@everyone is every member, so it can't be picked for a keyword. Nothing was changed. Pick the roles or members you mean, or have the keyword count everyone."
+
+
+def with_lists(now: GuildRules, lists: Mapping[str, frozenset[int]]) -> GuildRules:
+    """A copy of the settings with the given SETTING_LISTS. Raises ValueError, with a sentence for the person, for a value that can't be an ID, and for more than MAX_RULE_TARGETS, the most the menus in Discord can show. A list that is longer already may stay so and get shorter."""
+    for name, picked in lists.items():
+        if not are_ids(picked):
+            raise ValueError(f"One of the {SETTING_LISTS[name]} doesn't exist. Pick again.")
+        if len(picked) > max(MAX_RULE_TARGETS, len(getattr(now, name))):
+            raise ValueError(f"Pick at most {MAX_RULE_TARGETS} {SETTING_LISTS[name]}, counting the ones already saved.")
+    return replace(now, **lists)
+
+
+def merged[T](now: Collection[T], was: Collection[T], picked: Collection[T]) -> frozenset[T]:
+    """Applies the user's additions and removals (relative to `was`) onto the current saved list `now`. Called under the server lock so concurrent edits aren't lost."""
+    return (frozenset(now) - (frozenset(was) - frozenset(picked))) | (frozenset(picked) - frozenset(was))
+
+
+# What each of a keyword rule's modes gives a meaning to: the same members are left out under one mode and the only ones counted under another, so a mode and its lists are saved together or not at all.
+RULE_LISTS: dict[str, tuple[str, ...]] = {"channel_mode": ("channels",), "people_mode": ("roles", "users")}
+# The KeywordRule fields that only the database sets, whatever the rule somebody saves says.
+KEPT_FIELDS = ("rules_at", "added_at")
+RULE_CONFLICTS: dict[str, str] = {
+    "channel_mode": "Where this keyword is counted was changed somewhere else since you opened it, so nothing was saved. Open the keyword again to see it as it is now, then make your change.",
+    "people_mode": "Whose messages this keyword counts was changed somewhere else since you opened it, so nothing was saved. Open the keyword again to see it as it is now, then make your change.",
+}
+
+
+# For each of a keyword's modes that go by a list, the two that mean the opposite with the same list.
+OPPOSITE_MODES: dict[str, tuple[str, str]] = {"channel_mode": ("only", "exclude"), "people_mode": ("only", "ignore")}
+
+
+def turned_around(rule: KeywordRule, field: str, mode: str) -> bool:
+    """Whether `mode` means the opposite of the rule's own, so that the channels or members it leaves out would become the only ones it counts. Its list is never carried over then."""
+    return {getattr(rule, field), mode} == set(OPPOSITE_MODES.get(field, ()))
+
+
+def merge_keyword_rule(now: KeywordRule, was: KeywordRule, picked: KeywordRule) -> KeywordRule:
+    """Merges a user's `picked` edits (relative to `was`) onto the live saved rule `now`. Within the same mode, merges list diffs onto the current list; under a new mode, uses the picked lists. Raises ValueError with a user-facing message if the user changed a mode or its list while someone else switched that mode."""
+    tied = {name for mode, lists in RULE_LISTS.items() for name in (mode, *lists)}
+    changes = {
+        item.name: getattr(picked, item.name)
+        for item in fields(KeywordRule)
+        if item.name not in ("keyword", *KEPT_FIELDS, *tied) and getattr(picked, item.name) != getattr(was, item.name)
+    }
+    for mode, lists in RULE_LISTS.items():
+        mine = {name: getattr(picked, name) for name in (mode, *lists)}
+        if any(all(getattr(rule, name) == value for name, value in mine.items()) for rule in (was, now)):
+            continue
+        if getattr(now, mode) != getattr(was, mode):
+            raise ValueError(RULE_CONFLICTS[mode])
+        if mine[mode] == getattr(was, mode):
+            mine |= {name: merged(getattr(now, name), getattr(was, name), mine[name]) for name in lists}
+        changes |= mine
+    return replace(now, **changes)
 
 
 def matching_changed(old: KeywordRule, new: KeywordRule) -> bool:
@@ -525,25 +697,167 @@ def matching_changed(old: KeywordRule, new: KeywordRule) -> bool:
     return any(getattr(old, key) != getattr(new, key) for key in keys)
 
 
+# The width of the tables' keyword VARCHAR(255) columns.
+KEYWORD_LIMIT = 255
+# The most keywords a server can add: every message is searched for each of them. A server that already has more keeps them.
+KEYWORDS_PER_SERVER = 500
+
+
+class KeywordChange(NamedTuple):
+    """Result of saving user-submitted keywords: added, existing, skipped (over `KEYWORD_LIMIT` or `KEYWORDS_PER_SERVER`), and for whole-list edits, concurrent changes made since the form opened (`kept` additions and `dropped` removals)."""
+
+    added: list[str]
+    known: list[str]
+    too_long: list[str]
+    no_room: list[str]
+    kept: list[str]
+    dropped: list[str]
+
+    def total(self) -> int:
+        """How many keywords the server has after a whole list was saved."""
+        return len({folded(keyword) for keyword in (*self.added, *self.known, *self.kept)})
+
+    def meanwhile(self) -> str:
+        """A sentence for the person about what somebody else changed while they had the list open, or nothing."""
+        what = [
+            f"{len(keywords)} {did}"
+            for keywords, did in ((self.kept, "added"), (self.dropped, "taken off"))
+            if keywords
+        ]
+        return f"What somebody else changed meanwhile stays: {' and '.join(what)}." if what else ""
+
+    def left_out(self) -> str:
+        """A sentence or two for the person about the keywords that were left out, or nothing."""
+        why = []
+        if self.too_long:
+            why.append(f"{len(self.too_long)} left out for being over {KEYWORD_LIMIT} characters.")
+        if self.no_room:
+            why.append(
+                f"{len(self.no_room)} left out because a server can have {KEYWORDS_PER_SERVER} keywords at most."
+            )
+        return " ".join(why)
+
+
+# Characters nobody sees, which some keyboards and copied text put between letters: the zero-width space, the word joiner, the byte order mark, the soft hyphen, and the selector that asks for an emoji's picture. The joiners that make one emoji of several, or shape letters in Persian and Hindi, are left in.
+_UNSEEN = dict.fromkeys((0x200B, 0x2060, 0xFEFF, 0x00AD, 0xFE0F))
+
+
+def plain(text: str) -> str:
+    """The text without the characters nobody sees, and with each accent written the one way, because some keyboards type é as an e and an accent after it."""
+    return text if text.isascii() else unicodedata.normalize("NFC", text.translate(_UNSEEN))
+
+
+def folded(keyword: str) -> str:
+    """Normalizes a keyword for duplicate matching (`plain` + lowercase, matching `keyword_pattern`): maps Turkish `İ` to `i` and Greek final `ς` to `σ`, avoiding `casefold()` which conflates `ß` and `ss` even though neither matches the other."""
+    if keyword.isascii():
+        return keyword.lower()
+    # lower() makes İ an i with a dot of its own, and is asked before the accents are joined because it can leave some apart.
+    lowered = keyword.translate(_UNSEEN).lower().replace("i\u0307", "i").replace("ς", "σ")
+    return unicodedata.normalize("NFC", lowered)
+
+
+def _marks() -> str:
+    """The inside of a regex character class for the accents and vowel signs that are characters of their own, which `\\w` leaves out although Hindi, Thai and Arabic words are written with them. The variation selectors aren't part of a word."""
+    ranges: list[list[int]] = []
+    for point in range(0x300, 0x10000):
+        if unicodedata.category(chr(point)) in ("Mn", "Mc") and not 0xFE00 <= point <= 0xFE0F:
+            if ranges and ranges[-1][1] == point - 1:
+                ranges[-1][1] = point
+            else:
+                ranges.append([point, point])
+    return "".join(f"{chr(low)}-{chr(high)}" for low, high in ranges)
+
+
+_MARKS = _marks()
+_MARK = re.compile(f"[{_MARKS}]")
+# A word, as keywords are matched: a run of letters, digits, underscores and the marks written on them.
+WORD = re.compile(rf"[\w{_MARKS}]+")
+# How many underscores around a word are formatting: Discord writes _italics_, __underlined__ and ___both___ with them. More are part of the word.
+UNDERSCORES = 3
+# What goes on with an emoji, so that the emoji before it isn't said on its own: a joiner, a skin tone, a keycap, or the letters of a flag like Scotland's.
+_EMOJI_GOES_ON = "\u200d\u20e3\U0001f3fb-\U0001f3ff\U000e0020-\U000e007f"
+_ENDS_WITH_CUSTOM_EMOJI = re.compile(rf"(?:{CUSTOM_EMOJI_PATTERN.pattern})\Z", re.ASCII)
+
+
+class Spelling(NamedTuple):
+    """A message's text as one kind of keyword is looked for in it: the text, how often each of its words is in it, and whether it has marks (`_MARKS`)."""
+
+    text: str
+    words: dict[str, int]
+    marked: bool
+
+
+class Said:
+    """What one message says, as keywords are looked for in it: worked out once, however many keywords the server has."""
+
+    __slots__ = ("content", "spellings")
+
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.spellings: dict[bool, Spelling] = {}
+
+    def spelled(self, exact: bool) -> Spelling:
+        """The message with its capitals for a keyword that goes by exact case, and folded for the others."""
+        if exact not in self.spellings:
+            text = plain(self.content) if exact else folded(self.content)
+            words = Counter(WORD.findall(text))
+            if "_" in text:
+                for word, times in list(words.items()):
+                    bare = word.strip("_")
+                    before = word.find(bare)
+                    if bare and bare != word and max(before, len(word) - before - len(bare)) <= UNDERSCORES:
+                        words[bare] += times
+            self.spellings[exact] = Spelling(text, words, not text.isascii() and _MARK.search(text) is not None)
+        return self.spellings[exact]
+
+
+def _edge(text: str, end: bool, wildcard: bool, letter: str, marks: str) -> str:
+    """Returns the boundary assertion before (or after, when `end=True`) a keyword for whole-word matching. In wildcards, `?` is a word character and `*` absorbs underscores. Checks word/digit/mark boundaries past formatting underscores, non-word characters beside `_`, non-alphanumerics beside symbols like `c++` or `:3`, and non-joining continuations beside emoji."""
+    look = "(?!" if end else "(?<!"
+    char = text[-1] if end else text[0]
+    if char == "_" or (wildcard and char == "*"):
+        return f"{look}{letter})"
+    if (wildcard and char == "?") or WORD.match(char):
+        return f"_{{0,{UNDERSCORES}}}(?!{letter})" if end else f"(?<!{letter})_{{0,{UNDERSCORES}}}"
+    if (_ENDS_WITH_CUSTOM_EMOJI.search if end else CUSTOM_EMOJI_PATTERN.match)(text):
+        return ""
+    if char >= "\U0001f000" or unicodedata.category(char) == "So":
+        return f"{look}[{_EMOJI_GOES_ON}])" if end else f"{look}\u200d)"
+    return rf"{look}[^\W_])" + (f"{look}[{marks}])" if marks else "")
+
+
+def _wildcard_source(text: str, letter: str) -> str:
+    """Builds a backtracking-safe regex for `*` and `?` over `letter` (letters, digits, underscores and combining marks). Because `re` holds the GIL, merges adjacent wildcards and wraps tokens after `*` in atomic groups so the engine never tries exponential splits between multiple `*`s; only the suffix after the final `*` backtracks."""
+    parts: list[str] = [""]
+    for piece in re.split(r"([*?]+)", text):
+        if "*" in piece:
+            least = piece.count("?")
+            parts += [rf"{letter}{{{least},{least + WILDCARD_SPAN}}}", ""]
+        elif piece.startswith("?"):
+            parts[-1] += rf"{letter}{{{len(piece)}}}"
+        else:
+            parts[-1] += re.escape(piece)
+    first, *rest = parts
+    stars = list(zip(rest[::2], rest[1::2], strict=True))
+    between = "".join(rf"(?>{star}?{then})" for star, then in stars[:-1])
+    return first + between + "".join(star + then for star, then in stars[-1:])
+
+
 @lru_cache(maxsize=4096)
-def keyword_pattern(keyword: str, match_mode: str = "word", case_sensitive: bool = False) -> re.Pattern[str]:
-    """The compiled pattern for a keyword, cached because every message is checked against every keyword. A whole-word match puts `\\b` at an edge that is a word character and a whitespace boundary at one that is a symbol (so `c++` and `:3` match on their own but not inside other words). A pattern's `*` and `?` match only letters, digits and underscores, at most WILDCARD_SPAN for a `*`, so matching stays fast whatever is typed."""
-    text = keyword if case_sensitive else keyword.lower()
+def keyword_pattern(
+    keyword: str, match_mode: str = "word", case_sensitive: bool = False, marked: bool = False
+) -> re.Pattern[str]:
+    """Compiles a regex for `KeywordRule.count` over `Said.spelled` text, adding `_edge` boundaries unless matching anywhere. Pass `marked=True` only when the message contains combining marks, since mark-aware patterns compile roughly 20x slower."""
+    text = plain(keyword) if case_sensitive else folded(keyword)
+    if not text:
+        return re.compile(r"(?!)")
     if match_mode == "contains":
         return re.compile(re.escape(text))
-    if match_mode == "wildcard":
-        body = re.sub(r"\*+", "*", text)
-        pieces = [re.escape(piece) for piece in re.split(r"([*?])", body)]
-        source = "".join(
-            {"\\*": rf"\w{{0,{WILDCARD_SPAN}}}", "\\?": r"\w", "*": rf"\w{{0,{WILDCARD_SPAN}}}", "?": r"\w"}.get(
-                piece, piece
-            )
-            for piece in pieces
-        )
-        return re.compile(rf"(?<!\w){source}(?!\w)")
-    left = r"\b" if re.match(r"\w", text[0]) else r"(?<!\S)"
-    right = r"\b" if re.match(r"\w", text[-1]) else r"(?!\S)"
-    return re.compile(left + re.escape(text) + right)
+    marks = _MARKS if marked else ""
+    letter = rf"[\w{marks}]" if marked else r"\w"
+    wildcard = match_mode == "wildcard"
+    before, after = (_edge(text, end, wildcard, letter, marks) for end in (False, True))
+    return re.compile(before + (_wildcard_source(text, letter) if wildcard else re.escape(text)) + after)
 
 
 @dataclass(frozen=True, slots=True)
@@ -577,6 +891,22 @@ class ServerRules:
     def keyword(self, name: str) -> KeywordRule | None:
         return next((rule for rule in self.keywords if rule.keyword == name), None)
 
+    def counts_anything(self) -> bool:
+        """Whether a message can add anything by these rules. Counting only keywords adds nothing while there are none."""
+        return self.settings.counts_anything() and (bool(self.keywords) or not self.settings.counts_only_keywords())
+
+    @cached_property
+    def reaches_further(self) -> bool:
+        """Whether any keyword can count in a channel the server doesn't count."""
+        return any(rule.channel_mode in ("everywhere", "only") for rule in self.keywords)
+
+    @property
+    def uses_roles(self) -> bool:
+        """Whether any rule goes by the roles a message's author has."""
+        return bool(self.settings.ignored_roles) or any(
+            rule.roles and rule.people_mode != "everyone" for rule in self.keywords
+        )
+
     def admits(self, author: Author, content: str, place: Place) -> bool:
         """Whether the server's own filters (tracking on, who, which kind of channel, command prefixes) let a message be counted at all."""
         settings = self.settings
@@ -588,11 +918,7 @@ class ServerRules:
             return False
         if author.user_id in settings.ignored_users or author.role_ids & settings.ignored_roles:
             return False
-        if (
-            (place.kind == "thread" and not settings.count_threads)
-            or (place.kind == "forum_post" and not settings.count_forums)
-            or (place.kind == "voice" and not settings.count_voice_chats)
-        ):
+        if not settings.counts_kind(place.kind):
             return False
         prefixes = settings.prefixes()
         return not (prefixes and (content or "").lstrip().startswith(prefixes))
@@ -604,47 +930,103 @@ class ServerRules:
             return None
         settings = self.settings
         keywords: dict[str, int] = {}
-        if settings.track_keywords and self.keywords:
-            lowered = content.lower()
+        # A post of only files or stickers has no text to search.
+        if content and settings.track_keywords and self.keywords and (place.tracked or self.reaches_further):
+            said = Said(content)
             for rule in self.keywords:
                 if rule.in_scope(place) and rule.counts_author(author):
-                    hits = rule.count(content, lowered)
+                    hits = rule.count(said)
                     if hits:
                         keywords[rule.keyword] = hits
         if not place.tracked:
             return MessageStats(0, 0, 0, keywords, messages=0) if keywords else None
-        custom = len(CUSTOM_EMOJI_PATTERN.findall(content)) if settings.track_custom_emojis else 0
-        unicode = (
-            len(UNICODE_EMOJI_PATTERN.findall(CUSTOM_EMOJI_PATTERN.sub("", content)))
-            if settings.track_unicode_emojis
-            else 0
-        )
-        links = sum(1 for word in content.split() if _is_link(word)) if settings.track_links else 0
-        return MessageStats(
+        emojis = links = 0
+        if content:
+            if settings.track_custom_emojis or settings.track_unicode_emojis:
+                emojis = count_emojis(content, settings.track_custom_emojis, settings.track_unicode_emojis)
+            if settings.track_links:
+                links = sum(map(links_in, content.split())) if "://" in content else 0
+        stats = MessageStats(
             words=count_words(content, settings) if settings.track_words else 0,
             attachments=(files if settings.track_files else 0) + (stickers if settings.track_stickers else 0) + links,
-            emojis=custom + unicode,
+            emojis=emojis,
             keywords=keywords,
             messages=1 if settings.track_messages else 0,
         )
+        return None if stats == NOTHING else stats
 
 
-def _is_link(word: str) -> bool:
-    return word.strip("<>()\"'").lower().startswith(LINK_PREFIXES)
+def links_in(word: str) -> int:
+    """How many links a whitespace-separated piece of a message has: one for each `[text](address)`, or else one for an address, with whatever is around it."""
+    if "://" not in word:
+        return 0
+    return len(NAMED_LINK_PATTERN.findall(word)) or int(LINK_PATTERN.search(word) is not None)
+
+
+def without_code(content: str) -> str:
+    """The message with a space for each code block and piece of inline code. As in Discord, a run of backticks is closed by the next run as long, and a run of three or more by any other such run."""
+    runs = list(BACKTICKS_PATTERN.finditer(content))
+    # Each run's next one of its kind, worked out from the end, so a message of backticks only is read once.
+    closes: list[int | None] = [None] * len(runs)
+    ahead: dict[int, int] = {}
+    for index in range(len(runs) - 1, -1, -1):
+        kind = min(len(runs[index][0]), 3)
+        closes[index] = ahead.get(kind)
+        ahead[kind] = index
+    kept: list[str] = []
+    index = end = 0
+    while index < len(runs):
+        close = closes[index]
+        if close is None:
+            index += 1
+            continue
+        kept += (content[end : runs[index].start()], " ")
+        end = runs[close].end()
+        index = close + 1
+    return "".join((*kept, content[end:]))
+
+
+def _is_sign(char: str) -> bool:
+    """Whether a character is punctuation in any script, or one Discord formats text with."""
+    return char in "<>|~`" or unicodedata.category(char).startswith("P")
+
+
+def _letters(word: str) -> int:
+    """How long a word is, without the punctuation and formatting around it and with each accent as part of its letter."""
+    if word.isalnum():
+        return len(word)
+    start, end = 0, len(word)
+    while start < end and _is_sign(word[start]):
+        start += 1
+    while end > start and _is_sign(word[end - 1]):
+        end -= 1
+    return sum(1 for char in plain(word[start:end]) if not unicodedata.category(char).startswith("M"))
 
 
 def count_words(content: str, settings: GuildRules) -> int:
-    """The words a message counts as under the server's word rules: whitespace-separated pieces, less the ones the rules skip."""
-    text = CODE_PATTERN.sub(" ", content) if settings.words_skip_code else content
+    """The words a message counts as under the server's word rules: whitespace-separated pieces, less the ones the rules skip. A piece is skipped as a mention or a custom emoji when nothing but punctuation is left without them."""
+    text = without_code(content) if settings.words_skip_code else content
+    skipped = [
+        pattern
+        for skip, pattern in (
+            (settings.words_skip_mentions, MENTION_PATTERN),
+            (settings.words_skip_custom_emojis, CUSTOM_EMOJI_PATTERN),
+        )
+        if skip
+    ]
+    if settings.words_skip_mentions and "</" in text:
+        # A command's mention has its subcommand after a space, and is one piece all the same.
+        text = COMMAND_MENTION_PATTERN.sub(lambda match: match[0].replace(" ", ""), text)
     total = 0
     for word in text.split():
-        if settings.words_skip_links and _is_link(word):
+        if settings.words_skip_links and links_in(word):
             continue
-        if settings.words_skip_mentions and MENTION_PATTERN.match(word):
+        rest = word
+        for pattern in skipped:
+            rest = pattern.sub("", rest)
+        if rest != word and all(map(_is_sign, rest)):
             continue
-        if settings.words_skip_custom_emojis and CUSTOM_EMOJI_PATTERN.fullmatch(word):
-            continue
-        if settings.min_word_length > 1 and len(word.strip(".,!?;:\"'()[]{}*_~")) < settings.min_word_length:
+        if settings.min_word_length > 1 and _letters(word) < settings.min_word_length:
             continue
         total += 1
     return total
@@ -672,7 +1054,7 @@ def counting_changed(old: GuildRules, new: GuildRules) -> bool:
 PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
     "keywords_only": (
         "Keyword tracker",
-        "Counts only your keywords, in every channel, and nothing else. Words, messages, attachments, emojis and voice time stop being counted. Keywords you add later count in every channel too.",
+        "Counts only your keywords, in every channel while tracking is on, and nothing else. Words, messages, attachments, emojis and voice time stop being counted. Keywords you add later count in every channel too.",
         {
             "track_words": False,
             "track_messages": False,
@@ -707,11 +1089,23 @@ PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
     ),
     "silent": (
         "Silent tracking",
-        "Counts everything quietly and answers lookups privately, so the bot never fills a channel. Pick command channels next if replies should stay in one place.",
+        "Answers lookups privately, so the bot never fills a channel. What is counted stays as it is. Pick command channels next if replies should stay in one place.",
         {"private_replies": True},
         None,
     ),
 }
+
+
+def preset_changes(rules: ServerRules, preset: str) -> tuple[dict[str, Any], str]:
+    """What a quick setup changes from where the server is now: the settings that change with their new values, and a sentence on the keywords that move to its channel mode and those of them that lose the channels picked for them ("" when none move)."""
+    _, _, wanted, channel_mode = PRESETS[preset]
+    changes = {name: value for name, value in wanted.items() if getattr(rules.settings, name) != value}
+    moving = [rule for rule in rules.keywords if channel_mode is not None and rule.channel_mode != channel_mode]
+    if not moving:
+        return changes, ""
+    said = f"{len(moving)} keyword(s) will be counted in {CHANNEL_MODES[channel_mode].lower()}."
+    losing = sum(1 for rule in moving if rule.channel_mode in LISTED_CHANNEL_MODES)
+    return changes, f"{said} The channels picked for {losing} of them are cleared." if losing else said
 
 
 def rule_fields() -> tuple[str, ...]:
@@ -728,6 +1122,53 @@ def stored_text(value: Any) -> str:
     return str(value)
 
 
+def whole_number(value: Any, limit: int = 2**63) -> int | None:
+    """Returns `value` as an int from 0 up to `limit` - 1, when it is an int or a string of ASCII digits, otherwise None. The limit it has by itself is that of IDs and of the database's BIGINT.
+
+    It reads IDs, page numbers and stored values from outside the bot. A bool, a float (which can be infinity or not a number), a minus sign, and digits like the Arabic ones or a superscript two are all refused. The length is checked first, because int() refuses thousands of digits.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        if not (value.isascii() and value.isdigit()) or len(value) > 20:
+            return None
+        value = int(value)
+    if not isinstance(value, int) or not 0 <= value < limit:
+        return None
+    return value
+
+
+def stored_number(raw: Any) -> int | None:
+    """The whole number a stored value holds, or None when it isn't one (see whole_number)."""
+    return whole_number(str(raw).strip())
+
+
+# What each KeywordRule field with fixed choices can be, and the numbers with a range.
+RULE_CHOICES: dict[str, Mapping[str, str]] = {
+    "match_mode": MATCH_MODES,
+    "channel_mode": CHANNEL_MODES,
+    "people_mode": PEOPLE_MODES,
+    "alert_mode": ALERT_MODES,
+}
+RULE_RANGES: dict[str, tuple[int, int]] = {"alert_step": ALERT_STEP_RANGE, "alert_cooldown": ALERT_COOLDOWN_RANGE}
+
+
+def _rule_column(name: str, raw: Any) -> Any:
+    """A stored column of `keyword` as its KeywordRule field, or the field's default when the rule couldn't go by it."""
+    default = getattr(KeywordRule, name)
+    if isinstance(default, bool):
+        return stored_number(raw) == 1 or str(raw).strip().lower() == "true"
+    if isinstance(default, int):
+        number = stored_number(raw)
+        low, high = RULE_RANGES.get(name, (0, 2**63))
+        return number if number is not None and low <= number <= high else default
+    if name in RULE_CHOICES:
+        return raw if raw in RULE_CHOICES[name] else default
+    # The reaction: one Discord would refuse every time reads as none.
+    typed = qualify_emoji(str(raw or "").strip())
+    return typed if is_emoji(typed) else default
+
+
 def rules_from_rows(
     settings: Iterable[tuple[str, str]],
     ignored_roles: Iterable[tuple[int]],
@@ -738,52 +1179,59 @@ def rules_from_rows(
     roles: Iterable[tuple[str, int]],
     users: Iterable[tuple[str, int]],
 ) -> ServerRules:
-    """Builds a server's rules from the rows of its tables, as `database.get_rules` reads them: `keywords` rows are the keyword then the columns of `rule_fields()` in order."""
-    picked: dict[str, dict[str, set]] = {}
+    """Constructs `ServerRules` from raw database rows (`database.get_rules`), where keyword rows start with the keyword followed by `rule_fields()`. Bad column values fall back to defaults and malformed keywords or IDs are logged and skipped so corrupted rows never halt server counting."""
+    unusable = 0
+    picked: dict[str, dict[str, set[int]]] = {}
     for kind, rows in (("channels", scope), ("roles", roles), ("users", users)):
         for keyword, target in rows:
-            picked.setdefault(keyword, {"channels": set(), "roles": set(), "users": set()})[kind].add(int(target))
+            if found := stored_number(target):
+                picked.setdefault(keyword, {}).setdefault(kind, set()).add(found)
+            else:
+                unusable += 1
     names = rule_fields()
-    defaults = KeywordRule("")
     keyword_rules: list[KeywordRule] = []
-    for row in keywords:
-        values: dict[str, Any] = {}
-        for name, raw in zip(names, row[1:]):
-            default = getattr(defaults, name)
-            values[name] = (
-                bool(raw)
-                if isinstance(default, bool)
-                else int(raw)
-                if isinstance(default, int)
-                else str(raw if raw is not None else default)
-            )
-        lists = picked.get(row[0], {})
-        keyword_rules.append(
-            KeywordRule(
-                row[0], **values, **{kind: frozenset(lists.get(kind, ())) for kind in ("channels", "roles", "users")}
-            )
-        )
-    row_values = {name: value for name, value in settings}
+    for keyword, *columns in keywords:
+        if is_blank(keyword or ""):
+            unusable += 1
+            continue
+        values = {name: _rule_column(name, raw) for name, raw in zip(names, columns)}
+        if values["match_mode"] == "wildcard" and only_wildcards(keyword):
+            values["match_mode"] = "word"
+        lists = {kind: frozenset(targets) for kind, targets in picked.get(keyword, {}).items()}
+        keyword_rules.append(without_unused_lists(KeywordRule(keyword, **values, **lists)))
+    server_lists = [
+        [stored_number(row[0]) for row in rows] for rows in (ignored_roles, ignored_users, command_channels)
+    ]
+    unusable += sum(not found for listed in server_lists for found in listed)
+    if unusable:
+        log.warning("Passed over %s stored rows of a server's rules that can't be used.", unusable)
     guild = GuildRules.from_row(
-        row_values or None,
-        (int(row[0]) for row in ignored_roles),
-        (int(row[0]) for row in ignored_users),
-        (int(row[0]) for row in command_channels),
+        dict(settings) or None, *([found for found in listed if found] for listed in server_lists)
     )
     return ServerRules(guild, tuple(keyword_rules))
 
 
-def day_number(moment: Any, utc_offset: int = 0) -> int:
-    """The day a moment falls on in a time zone `utc_offset` minutes from UTC, as YYYYMMDD, the `day` of the daily tables."""
-    from datetime import timedelta
+def _local(moment: datetime, utc_offset: int) -> datetime:
+    """A moment in a time zone `utc_offset` minutes from UTC. One without a time zone of its own is taken as UTC."""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return moment + timedelta(minutes=utc_offset)
 
-    local = moment + timedelta(minutes=utc_offset)
+
+def day_number(moment: datetime, utc_offset: int = 0) -> int:
+    """The day a moment falls on in a time zone `utc_offset` minutes from UTC, as YYYYMMDD, the `day` of the daily tables."""
+    local = _local(moment, utc_offset)
     return local.year * 10000 + local.month * 100 + local.day
 
 
-def hour_number(moment: Any, utc_offset: int = 0) -> int:
+def hour_number(moment: datetime, utc_offset: int = 0) -> int:
     """The hour (0 to 23) of a moment in a time zone `utc_offset` minutes from UTC, the `hour` of hourly_counts."""
-    return ((moment.hour * 60 + moment.minute + utc_offset) // 60) % 24
+    return _local(moment, utc_offset).hour
+
+
+def on_off(value: Any) -> str:
+    """How the menus and the website write a setting that is on or off."""
+    return "On" if value else "Off"
 
 
 def format_utc_offset(minutes: int) -> str:
@@ -795,25 +1243,27 @@ def format_utc_offset(minutes: int) -> str:
     return f"UTC{sign}{hours}:{rest:02d}" if rest else f"UTC{sign}{hours}"
 
 
-UTC_OFFSET_PATTERN = re.compile(r"^(?:utc|gmt)?\s*([+-]?)\s*(\d{1,2})(?:[:.](\d{1,2}))?$", re.IGNORECASE)
+# The minutes come after a colon, or right after two digits of hours ("+0530"). A dot begins decimal hours, of which only quarters are taken: "+5.30" could mean 5:30 or 5:18.
+UTC_OFFSET_PATTERN = re.compile(
+    r"(?:utc|gmt)? ?([+-]?) ?([0-9]{1,2})(?::([0-9]{2})|(?<=[0-9]{2})([0-9]{2})|\.(0|00|25|5|50|75))?", re.IGNORECASE
+)
+# The minus sign and the en dash that websites write offsets with.
+MINUS_SIGNS = str.maketrans("\u2212\u2013", "--")
 
 
 def parse_utc_offset(text: str) -> int:
-    """Reads a time zone typed as hours from UTC ("+1", "-5", "UTC+5:30", "GMT-3", "0") into minutes, raising ValueError with a plain message when it can't, or when it is outside UTC-12 to UTC+14."""
-    cleaned = text.strip()
-    if cleaned.lower() in ("", "utc", "gmt"):
+    """Reads a time zone typed as hours from UTC ("+1", "-5", "UTC+5:30", "+0530", "+5.5", "GMT-3", "0", "Z") into minutes, raising ValueError with a plain message when it can't, or when it is outside UTC-12 to UTC+14."""
+    cleaned = " ".join(text.split()).translate(MINUS_SIGNS)
+    if cleaned.lower() in ("", "utc", "gmt", "z"):
         return 0
-    match = UTC_OFFSET_PATTERN.match(cleaned)
+    match = UTC_OFFSET_PATTERN.fullmatch(cleaned)
     if not match:
         raise ValueError("Type the time zone as hours from UTC, like +1, -5 or +5:30.")
-    sign, hours, rest = match.groups()
-    if rest is not None and "." in cleaned:
-        # "+5.5" and "+5.75" are decimal hours.
-        minutes = round(float(f"{hours}.{rest}") * 60)
-    else:
-        if rest is not None and int(rest) >= 60:
-            raise ValueError("Minutes after the colon go up to 59.")
-        minutes = int(hours) * 60 + int(rest or 0)
+    sign, hours, after_colon, compact, decimals = match.groups()
+    rest = int(after_colon or compact or 0)
+    if rest >= 60:
+        raise ValueError("Minutes go up to 59.")
+    minutes = int(hours) * 60 + (round(float(f"0.{decimals}") * 60) if decimals else rest)
     minutes = -minutes if sign == "-" else minutes
     setting = SETTING_BY_NAME["utc_offset"]
     if not setting.low <= minutes <= setting.high:
@@ -851,8 +1301,21 @@ def rule_badges(rule: KeywordRule) -> list[str]:
     return badges
 
 
-def not_counted_reason(rules: ServerRules, author: Author, content: str, place: Place) -> str:
-    """Says in plain words why a message adds nothing to the server's stats, or returns "" when it does count."""
+def ignored_reason(settings: GuildRules, author: Author) -> str:
+    """Says in plain words why nothing this member writes is counted in the server, or returns "" when a manager ignores neither them nor a role of theirs."""
+    if author.user_id in settings.ignored_users:
+        return "This member's messages aren't counted here."
+    if author.role_ids & settings.ignored_roles:
+        return "This member has a role whose messages aren't counted here."
+    return ""
+
+
+def not_counted_reason(
+    rules: ServerRules, author: Author, content: str, place: Place, files: int = 0, stickers: int = 0
+) -> str:
+    """Says in plain words why a message adds nothing to the server's stats, or returns "" when `ServerRules.measure` finds something in it to count, if only a keyword that reaches a channel the server doesn't count."""
+    if rules.measure(content, files, stickers, place, author) is not None:
+        return ""
     settings = rules.settings
     if not place.server_on:
         return "Tracking is off in this server."
@@ -860,10 +1323,8 @@ def not_counted_reason(rules: ServerRules, author: Author, content: str, place: 
         return "Webhook messages aren't counted here."
     if author.bot and not author.webhook and not settings.count_bots:
         return "Bot messages aren't counted here."
-    if author.user_id in settings.ignored_users:
-        return "This member's messages aren't counted here."
-    if author.role_ids & settings.ignored_roles:
-        return "This member has a role whose messages aren't counted here."
+    if ignored := ignored_reason(settings, author):
+        return ignored
     if place.kind == "thread" and not settings.count_threads:
         return "Messages in threads aren't counted here."
     if place.kind == "forum_post" and not settings.count_forums:
@@ -873,7 +1334,7 @@ def not_counted_reason(rules: ServerRules, author: Author, content: str, place: 
     if settings.prefixes() and (content or "").lstrip().startswith(settings.prefixes()):
         return "It starts with a command prefix this server skips."
     if not settings.counts_anything():
-        return "Every kind of count is turned off in this server."
+        return "Every kind of count for messages is turned off in this server."
     if not place.tracked:
         return "This channel isn't counted (only keywords set to reach it are)."
-    return ""
+    return "Nothing in it is of a kind this server counts."

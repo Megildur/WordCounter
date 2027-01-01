@@ -1,16 +1,20 @@
-"""Records the servers the bot joins or leaves (a banned server's events never reach it), in bot_server_joins.log and, when BOT_WEBHOOK_URL is set, as a card posted to that Discord webhook."""
+"""Logs server joins and leaves (skipping banned servers) to `bot_server_joins.log` and, if `BOT_WEBHOOK_URL` is set, posts a summary card to that webhook."""
 
 from __future__ import annotations
+import asyncio
 import logging
 import logging.handlers
 import queue
 import discord
 from discord.ext import commands
-from cogs.utils import people
-from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, safe_name
+from cogs.utils import background, people
+from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, one_line, safe_name
 from cogs.utils.config import WEBHOOK_URL, daily_log_handler
 from cogs.utils.http import get_session
-from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.redact import RedactingFormatter
+from cogs.utils.resilience import DISCORD_REST_ERRORS, describe, is_transient_error, tracker
+
+log = logging.getLogger(__name__)
 
 
 async def owner_display_name(bot: commands.Bot, guild: discord.Guild) -> str:
@@ -25,11 +29,13 @@ async def owner_display_name(bot: commands.Bot, guild: discord.Guild) -> str:
 
 
 def guild_log_view(bot: commands.Bot, guild: discord.Guild, owner: str, joined: bool) -> discord.ui.LayoutView:
+    """Builds the public support-server card for a join or leave, omitting server and owner IDs as required by the Privacy Policy."""
+    servers = len(bot.guilds)
     return create_v2_view(
         "Joined server" if joined else "Left server",
-        f"**{safe_name(guild.name)}**",
+        f"**{safe_name(one_line(guild.name) or 'Unnamed server')}**",
         fields=[("Owner", safe_name(owner)), ("Members", people.people_and_bots(people.guild_counts(guild)))],
-        footer=f"Now in {len(bot.guilds):,} servers",
+        footer=f"Now in {servers:,} server{'' if servers == 1 else 's'}",
         thumbnail_url=guild.icon.url if guild.icon else None,
         color=SUCCESS_COLOR if joined else NEUTRAL_COLOR,
     )
@@ -39,10 +45,14 @@ class ServerJoinLogger(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.logger = logging.getLogger("bot_server_joins")
+        self.listener: logging.handlers.QueueListener | None = None
+
+    async def cog_load(self) -> None:
+        # Not in __init__: a cog that was built but never added is never unloaded, which would leave its file open and its thread running.
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
         self.file_handler = daily_log_handler("bot_server_joins.log")
-        self.file_handler.setFormatter(logging.Formatter("%(asctime)s - %(message)s"))
+        self.file_handler.setFormatter(RedactingFormatter("%(asctime)s - %(message)s"))
         self._log_queue: queue.SimpleQueue = queue.SimpleQueue()
         self.handler = logging.handlers.QueueHandler(self._log_queue)
         self.logger.addHandler(self.handler)
@@ -50,23 +60,31 @@ class ServerJoinLogger(commands.Cog):
         self.listener.start()
 
     async def cog_unload(self) -> None:
+        if self.listener is None:
+            return
         # The named logger outlives the cog, so the handler must come off or a reload would write every line twice.
         self.logger.removeHandler(self.handler)
-        self.listener.stop()
         self.handler.close()
-        self.file_handler.close()
+        # Stopping the listener joins its thread, which may be waiting for the disk, so it happens off the event loop. The file stays open while a write is still under way.
+        stopping = asyncio.create_task(asyncio.to_thread(self.listener.stop))
+        await background.wait_ended([stopping], "join log")
+        if stopping.done():
+            self.file_handler.close()
 
     async def send_webhook_message(self, view: discord.ui.LayoutView) -> None:
         if not WEBHOOK_URL:
             return
-        # A bad URL or an HTTP error from the post is logged and swallowed, so it doesn't break the join and leave handlers.
+        # Swallow webhook errors so join/leave handlers never fail: count transient outages and log other failures via `describe` to avoid leaking the webhook token in aiohttp's error message.
         try:
             await discord.Webhook.from_url(WEBHOOK_URL, session=get_session()).send(
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except (discord.HTTPException, ValueError) as error:
-            self.logger.error("Webhook message failed: %s", error)
+        except (*DISCORD_REST_ERRORS, ValueError) as error:
+            if is_transient_error(error):
+                tracker("network").record_failure(error, "posting a join or leave notice")
+            else:
+                log.warning("Could not post a join or leave notice: %s", describe(error))
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
@@ -77,7 +95,9 @@ class ServerJoinLogger(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        self.logger.info("Guild remove: %s (%s)", guild.name, guild.id)
+        if guild.id in self.bot.blacklisted:
+            return
+        self.logger.info("Guild remove: %s (%s), owner %s (%s)", guild.name, guild.id, guild.owner, guild.owner_id)
         await self.send_webhook_message(
             guild_log_view(self.bot, guild, await owner_display_name(self.bot, guild), joined=False)
         )

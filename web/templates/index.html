@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% import "_macros.html" as ui with context %}
-{% block body_class %}has-band{% endblock %}
+{% block body_attributes %} class="has-band"{% endblock %}
 
 {% block content %}
 <section class="hero" aria-labelledby="hero-title">
@@ -13,11 +13,11 @@
           WordCounter counts words, messages, attachments, emojis and the keywords you choose, for every member and channel, and, if you turn it on, time in voice channels. It keeps a monthly history, can count messages sent before it joined your server, and can run a swear jar that fines swearing as a game.
         </p>
         <div class="hero__actions">
-          <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Add WordCounter</a>
+          <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Add WordCounter{{ ui.new_tab() }}</a>
           {{ ui.dashboard_link("btn btn--lg btn--ghost", "See your stats", "See your stats") }}
         </div>
         <p class="hero__aside">
-          Questions first? <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Ask in the support server</a>.
+          Questions first? <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Ask in the support server{{ ui.new_tab() }}</a>.
         </p>
       </div>
 
@@ -39,7 +39,7 @@
       ("Words counted", stats.words|num),
       ("Price", "Free"),
     ], "Live bot stats") }}
-    <p class="stats-note">Pulled from the bot when this page loaded. A dash means it hasn't counted anything yet.</p>
+    <p class="stats-note">Pulled from the bot when this page loaded. A dash means there's no number to show right now.</p>
   </div>
 </section>
 
@@ -56,7 +56,7 @@
     <div class="showcases">
       {% set shot = showcase.get("leaderboard") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Leaderboards for all of it</h3>
           <p>One command shows who leads in words, messages, attachments, emojis, voice time, overall activity, keywords or swears, with a button to switch between them. Pick a channel to see its top members and its month-by-month history.</p>
           <div class="chips">
@@ -69,7 +69,7 @@
 
       {% set shot = showcase.get("member-stats") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Every member's history</h3>
           <p>Member stats show anyone's totals, then page through each month with a per-channel breakdown. Right-click a member and pick User Stats to see the same thing without typing a command.</p>
           <div class="chips">
@@ -82,7 +82,7 @@
 
       {% set shot = showcase.get("analyze") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Counts from before it joined</h3>
           <p>Count one member's past messages using Discord's search, usually in a few minutes, or read every tracked channel, voice chat and thread in the server. Messages already counted live are skipped, so nothing is counted twice, and a long run picks up where it stopped if the bot restarts.</p>
           <div class="chips">
@@ -95,7 +95,7 @@
 
       {% set shot = showcase.get("settings") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Your rules</h3>
           <p>Track the whole server with an ignore list, or only the channels and categories you pick. Add the keywords you want counted, and reset counts for a member, a channel, both, or the whole server (its stats and settings, its swear jar, or both) whenever you need a fresh start.</p>
           <div class="chips">
@@ -107,14 +107,14 @@
 
       {% set shot = showcase.get("dashboard") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Your stats on the web</h3>
-          <p>Log in with Discord to see your own counts in every server you share with WordCounter. If you can manage a server, you also get its leaderboards, every member's stats, its daily trends and busiest hours, its settings and its swear jar, here in the browser.</p>
+          <p>Log in with Discord to see your own counts in every server you share with WordCounter. If you can manage a server, you also get its leaderboards, every member's stats, its settings, its swear jar and an Analytics page with daily trends, top channels and keywords, and the busiest hours, here in the browser.</p>
           <div class="chips">
             {{ ui.dashboard_link("chip") }}
           </div>
         </div>
-        {{ ui.screenshot(shot, "The Settings tab for a server on the WordCounter dashboard, with the tracking mode set to the whole server", "The dashboard on wordcounter.dev") }}
+        {{ ui.screenshot(shot, "The Tracking & channels page for a server on the WordCounter dashboard, with the tracking mode set to the whole server", "The dashboard on wordcounter.dev") }}
       </article>
     </div>
 
@@ -123,6 +123,21 @@
         <h3>Live tracking</h3>
         <div>
           <p>Every message in a tracked channel is counted as it's sent. Edit or delete a message that was counted and the counts are corrected. Attachments include files, stickers and links, and emojis include both standard and custom ones.</p>
+        </div>
+      </article>
+      <article class="feature-row">
+        <h3>Any number you ask for</h3>
+        <div>
+          <p>Ask for words, messages, attachments, emojis, voice time or a keyword, in a channel, a category or the whole server, for one member or everyone. Pick today, the last 7 or 30 days, a month, a year, all time or your own dates, and get the total or the top members and channels.</p>
+          <div class="chips">
+            <code class="chip">/count</code>
+          </div>
+        </div>
+      </article>
+      <article class="feature-row">
+        <h3>Voice time</h3>
+        <div>
+          <p>See how long members spend in voice and stage channels, next to their messages in the stats and on the leaderboard. WordCounter never joins a call and never records anything, only the time. It's off until a server turns it on.</p>
         </div>
       </article>
       <article class="feature-row">
@@ -143,7 +158,7 @@
       <article class="feature-row">
         <h3>Right-click apps</h3>
         <div>
-          <p>Right-click a member for their stats or keyword counts, or a message for what it counts for, its swear jar fine, or (for staff) to start tracking a word in it, without typing a command.</p>
+          <p>Right-click a member for their stats or keyword counts, or a message for what it counts for, its swear jar fine, or (with Manage Server) to start tracking a word in it, without typing a command.</p>
           <div class="chips">
             <span class="chip">User Stats</span>
             <span class="chip">Keyword Counts</span>
@@ -177,7 +192,7 @@
         <p class="eyebrow eyebrow--mark">Getting started</p>
         <h2 id="start-title" class="section-title display">Three steps</h2>
         <p>Type <code>/help</code> in Discord for a guide to every command, or browse them here.</p>
-        <a class="link" href="/commands">All {{ command_count }} commands</a>
+        <a class="link" href="/commands">All {% if command_count %}{{ command_count }} {% endif %}commands</a>
       </div>
 
       <ol class="next__list">
@@ -209,29 +224,29 @@
   </div>
 </section>
 
-<section class="section section--flush-top" aria-labelledby="specimen-title">
+<section class="section section--flush-top" aria-label="From the same lab">
   <div class="wrap">
     <article class="specimen theme-bz">
       <img class="specimen__img" src="/static/img/botzilla.webp?v={{ icon_version }}" alt="" width="144" height="144" loading="lazy">
       <div>
         <p class="eyebrow">Specimen 01 &middot; from the same lab</p>
-        <h2 id="specimen-title" class="display">Botzilla</h2>
+        <h2 class="display">Botzilla</h2>
         <p>One bot for your whole server: it keeps raiders out, welcomes new members and gives everyone something to do, with moderation and AutoMod, welcome cards, leveling, an economy, pixel-art pets and games with friends. Same developer, also free.</p>
       </div>
       <div class="specimen__actions">
-        <a href="{{ botzilla_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Meet Botzilla</a>
+        <a href="{{ botzilla_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Meet Botzilla{{ ui.new_tab() }}</a>
       </div>
     </article>
 
     <article class="specimen specimen--game theme-game">
-      <img class="specimen__img pixel-art" src="/static/img/game-title.png?v={{ pixel_version }}" alt="The game's title screen: BOTZILLA, SPECIMEN 01 in pixel letters over a planet" width="320" height="180" loading="lazy">
+      <img class="specimen__img pixel-art" src="/static/img/game-title.webp?v={{ pixel_version }}" alt="The game's title screen: BOTZILLA, SPECIMEN 01 in pixel letters over a planet" width="320" height="180" loading="lazy">
       <div>
         <p class="eyebrow">Free game &middot; browser, Discord and Android</p>
         <h2 class="display">Botzilla: Specimen 01</h2>
         <p>A pixel adventure about how Botzilla began, on a research station in orbit. WordCounter is in it too, as the station's archivist, counting every word, step and mistake out loud.</p>
       </div>
       <div class="specimen__actions">
-        <a href="{{ botzilla_url }}/game" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Play the game</a>
+        <a href="{{ botzilla_url }}/game" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Play the game{{ ui.new_tab() }}</a>
       </div>
     </article>
   </div>
@@ -258,15 +273,15 @@
         <div class="maker__actions">
           <a href="{{ developer.invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">
             <svg class="icon" aria-hidden="true"><use href="#i-discord"/></svg>
-            <span>Contact me on Discord</span>
+            <span>Contact me on Discord</span>{{ ui.new_tab() }}
           </a>
-          <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">or ask in the support server</a>
+          <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">or ask in the support server{{ ui.new_tab() }}</a>
         </div>
       </div>
 
       <article class="profile" {% if developer.status %}data-status="{{ developer.status }}"{% endif %} aria-label="{{ developer.name }}'s Discord profile">
         <div class="profile__banner">
-          {% if developer.banner_url %}<img src="{{ developer.banner_url }}" alt="" width="432" height="136" loading="lazy" decoding="async">{% endif %}
+          {% if developer.banner_url %}{{ cdn_picture(developer.banner_url, 432, 136, animated=True, lazy=True) }}{% endif %}
           {% if developer.status %}
             <p class="profile__presence">
               <span class="status-dot" aria-hidden="true"></span>
@@ -277,7 +292,7 @@
         <div class="profile__body">
           <div class="profile__id">
             <div class="profile__avatar">
-              <img class="avatar" src="{{ developer.avatar_url }}" alt="" width="88" height="88" loading="lazy" decoding="async">
+              {{ cdn_picture(developer.avatar_url or "/static/img/developer.webp?v=" ~ icon_version, 88, animated=True, lazy=True, cls="avatar") }}
               {% if developer.decoration_url %}<img class="profile__decor" src="{{ developer.decoration_url }}" alt="" width="109" height="109" loading="lazy" decoding="async">{% endif %}
               {% if developer.status %}<span class="status-dot" aria-hidden="true"></span>{% endif %}
             </div>
@@ -305,7 +320,7 @@
       <p>Add WordCounter to your server, or log in to see what it has counted for you.</p>
     </div>
     <div class="cta-band__actions">
-      <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--ink">Add WordCounter</a>
+      <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--ink">Add WordCounter{{ ui.new_tab() }}</a>
       {{ ui.dashboard_link("btn btn--lg btn--ink-ghost") }}
     </div>
   </div>

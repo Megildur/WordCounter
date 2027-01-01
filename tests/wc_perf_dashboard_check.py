@@ -14,8 +14,10 @@ os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 from cogs.utils import database as D
 from cogs.utils.sql_batch import Outcome
 import web as wc_web
-from web import auth, dashboard
+from web import auth, banner as web_banner, dashboard
 from cogs.utils.banner_store import BannerRow
+from cogs.utils.rules import KeywordRule, rule_fields
+from cogs.utils.server_banner import BannerSettings
 
 FAILS = []
 
@@ -112,6 +114,10 @@ async def main() -> int:
             return Outcome(1, [(3,)], 0)
         if "FROM keyword_user" in sql:
             return Outcome(1, [("python", 5)], 0)
+        if "FROM keyword " in sql:
+            # Every column the rules are read with, as the table holds them for a keyword nobody changed.
+            plain = [getattr(KeywordRule("python"), name) for name in rule_fields()] if "match_mode" in sql else []
+            return Outcome(1, [("python", *plain)], 0)
         if "FROM monthly_user_stats" in sql:
             return Outcome(1, [(2026, 11, 501, 250, 12, 3, 3)], 0)
         if "FROM monthly_user_keywords" in sql:
@@ -140,7 +146,6 @@ async def main() -> int:
     db, lock = make_db(handler)
     db.web_session_user = mock.AsyncMock(return_value=1)
     db.web_servers = lambda uid: []
-    db.get_leaderboard = mock.AsyncMock(side_effect=AssertionError("full get_leaderboard must not be called!"))
 
     guild = make_guild(30)
     bot = types.SimpleNamespace(
@@ -150,11 +155,14 @@ async def main() -> int:
         blacklisted=set(),
         db=db,
         get_guild=lambda gid: guild if gid == 77 else None,
+        get_user=lambda uid: None,
         get_cog=lambda name: None,
     )
     app = wc_web.create_app(bot)
 
-    with mock.patch.object(dashboard, "analysis_state", return_value=(False, False)):
+    # The member page reads the saved analysis with everything else, so a read of its own is a mistake.
+    own_read = mock.AsyncMock(side_effect=AssertionError("the analysis must not be read by itself!"))
+    with mock.patch.object(dashboard, "analysis_state", own_read):
         async with TestClient(TestServer(app)) as client:
             base_user = {"id": "1", "username": "u1", "name": "User01", "avatar_url": "https://cdn.example/1.png"}
             sid = auth.new_session_id()
@@ -182,7 +190,7 @@ async def main() -> int:
             )
             check("User02" in html2 and "250" in html2, "member_page renders target member bundled stats")
 
-            # 3. /members -> queries only the 25 visible IDs, never get_leaderboard (the server's rules are kept in memory)
+            # 3. /members -> queries only the 25 visible IDs (the server's rules are kept in memory)
             await db.get_rules(77)
             lock.acquires = 0
             lock.sessions.clear()
@@ -208,11 +216,22 @@ async def main() -> int:
 
             lock.acquires = 0
             lock.sessions.clear()
-            r5 = await client.get("/dashboard/77/leaderboard?page=99", cookies=cookies)
-            check(
-                r5.status == 200 and lock.acquires == 2,
-                f"/leaderboard clamps out-of-range page 99 to last page (status={r5.status}, locks={lock.acquires})",
-            )
+            for page in (99, 2**63 - 1):
+                lock.acquires = 0
+                lock.sessions.clear()
+                r5 = await client.get(f"/dashboard/77/leaderboard?page={page}", cookies=cookies)
+                text5 = await r5.text()
+                offsets = [
+                    params[-1] for batch in lock.sessions[-1].batches for sql, params in batch if "OFFSET" in sql
+                ]
+                check(
+                    r5.status == 200
+                    and lock.acquires == 1
+                    and "page 2 of 2" in text5
+                    and offsets[-1] == 25
+                    and max(offsets) < 2**63,
+                    f"/leaderboard shows the last page for page {page}, in one database block (status={r5.status}, locks={lock.acquires}, offsets={offsets})",
+                )
 
             # 5. the voice time leaderboard pages in SQL like the others and shows durations
             lock.sessions.clear()
@@ -237,9 +256,18 @@ async def main() -> int:
                 r7.status == 200
                 and html7.index("User02") < html7.index("User03")
                 and '<td class="num">70</td>' in html7
-                and "Overall in the whole server" in html7,
+                and "Overall in the whole server" in html7
+                and "are ranked" not in html7,
                 f"/leaderboard?metric=overall ranks by overall points (status={r7.status})",
             )
+
+            async def full(db_, query):
+                rows = [(uid, 5000 - uid) for uid in range(1, dashboard.lookup.RANK_LIMIT + 1)]
+                return dashboard.lookup.Result(query, dashboard.lookup.Window("all"), rows=rows)
+
+            with mock.patch.object(dashboard.lookup, "overall", full):
+                html7 = await (await client.get("/dashboard/77/leaderboard?metric=overall", cookies=cookies)).text()
+            check("Only the first 1,000 members are ranked." in html7, "and says so when it ends at 1,000 members")
 
             # 7. the server banner page, its save and its preview picture
             guild.features = []
@@ -254,6 +282,22 @@ async def main() -> int:
                 and "banner.png" not in html8,
                 f"/banner shows the settings and what Discord needs, and no preview without the cog (status={r8.status})",
             )
+            check(
+                html8.count("Server Boost Level 2") == 1,
+                f"it says once that a banner needs Level 2 ({html8.count('Server Boost Level 2')} times)",
+            )
+            check('data-field="_"' in html8, "a save that is refused has a place on the page to say why")
+            guild.features = ["BANNER"]
+            guild.me = types.SimpleNamespace(guild_permissions=types.SimpleNamespace(manage_guild=True))
+            db.has_tracking_enabled = mock.AsyncMock(return_value=True)
+            db.banner.return_value = BannerRow(77, BannerSettings(enabled=True), uploaded_at=1700000000.0)
+            up = await (await client.get("/dashboard/77/banner", cookies=cookies)).text()
+            check(
+                "Last sent November 14, 2023 at 22:13 UTC." in up,
+                "a banner that is up says when it was last sent, in UTC",
+            )
+            db.banner.return_value = BannerRow(77)
+            guild.features = []
             token = auth.csrf_token({**base_user, "sid": sid})
             form = {
                 "csrf": token,
@@ -268,12 +312,23 @@ async def main() -> int:
             saved = db.save_banner_settings.await_args.args[1] if db.save_banner_settings.await_args else None
             check(
                 r9.status == 302
-                and r9.headers["Location"].endswith("msg=banner_saved")
+                and r9.headers["Location"].endswith("msg=banner_kept")
                 and saved is not None
                 and (saved.enabled, saved.show_text, saved.show_voice, saved.timeframe, saved.accent, saved.title)
                 == (True, False, True, "30d", "pink", "Hi"),
                 f"saving the banner form keeps what was ticked and picked (status={r9.status})",
             )
+            guild.features = ["BANNER"]
+            guild.me = types.SimpleNamespace(guild_permissions=types.SimpleNamespace(manage_guild=True))
+            codes = []
+            for sent in (form, {name: value for name, value in form.items() if name != "enabled"}):
+                saved_to = await client.post("/dashboard/77/banner", data=sent, cookies=cookies, allow_redirects=False)
+                codes.append(saved_to.headers["Location"].rpartition("=")[2])
+            check(
+                codes == ["banner_saved", "banner_kept"],
+                f"only a banner that is on and that Discord takes is said to change in a minute or two ({codes})",
+            )
+            guild.features = []
             pictures = types.SimpleNamespace(
                 picture=mock.AsyncMock(return_value=b"\x89PNGfake"), refresh_soon=lambda gid: None
             )
@@ -285,6 +340,57 @@ async def main() -> int:
                 and "no-store" in r10.headers.get("Cache-Control", "")
                 and await r10.read() == b"\x89PNGfake",
                 f"the preview is the cog's picture, never cached (status={r10.status})",
+            )
+            head = await client.head("/dashboard/77/banner.png", cookies=cookies)
+            check(
+                head.status == 200 and head.content_type == "image/png" and pictures.picture.await_count == 1,
+                f"asking only for the preview's headers draws nothing (status={head.status}, {pictures.picture.await_count} drawn)",
+            )
+            guild.unavailable = True
+            away = await client.get("/dashboard/77/banner.png", cookies=cookies)
+            guild.unavailable = False
+            check(
+                away.status == 503 and pictures.picture.await_count == 1,
+                f"nor is one drawn for a server Discord has an outage in (status={away.status})",
+            )
+            statuses = [
+                (await client.get("/dashboard/77/banner.png", cookies=cookies)).status
+                for _ in range(web_banner.PREVIEWS.limit + 1)
+            ]
+            page = await client.get("/dashboard/77/banner", cookies=cookies)
+            check(
+                statuses[0] == 200 and statuses[-1] == 429 and page.status == 200,
+                f"one person can ask for only so many previews in a short time, and the page itself still opens ({statuses}, {page.status})",
+            )
+            web_banner.PREVIEWS.hits.clear()
+            drawn, wrote = pictures.picture.await_count, db.save_banner_settings.await_count
+            visitor, everyone = guild.members[0], list(guild.members)
+            nobody = discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
+            guild.fetch_member = mock.AsyncMock(side_effect=nobody)
+            plain, refused = dict(vars(visitor), roles=[]), {}
+            for label, change in {
+                "a member without Manage Server": {"guild_permissions": discord.Permissions.none()},
+                "a manager in timeout": {"is_timed_out": lambda: True, "guild_permissions": discord.Permissions.none()},
+                "someone who isn't in the server": None,
+                "a manager of a banned server": {},
+            }.items():
+                vars(visitor).update(change or {}, roles=[])
+                guild.members[:] = everyone if change is not None else everyone[1:]
+                bot.blacklisted = {77} if label.endswith("banned server") else set()
+                refused[label] = [
+                    (await client.get("/dashboard/77/banner", cookies=cookies)).status,
+                    (await client.get("/dashboard/77/banner.png", cookies=cookies)).status,
+                    (await client.head("/dashboard/77/banner.png", cookies=cookies)).status,
+                    (
+                        await client.post("/dashboard/77/banner", data=form, cookies=cookies, allow_redirects=False)
+                    ).status,
+                ]
+                vars(visitor).update(plain)
+            guild.members[:], bot.blacklisted = everyone, set()
+            check(
+                list(refused.values()) == [[403] * 4, [403] * 4, [404] * 4, [403] * 4]
+                and (pictures.picture.await_count, db.save_banner_settings.await_count) == (drawn, wrote),
+                f"only a manager can open the banner's page, see its preview or save it ({refused})",
             )
             bot.get_cog = lambda name: None
 

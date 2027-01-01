@@ -1,4 +1,4 @@
-"""The faster runtime stack: discord.py finds orjson; make_connector looks addresses up through aiodns by default, through threads with DNS_RESOLVER=threaded or when aiodns can't start; loop_factory picks uvloop only off Windows, with UVLOOP not 0 and uvloop installed; run_bot hands that loop to asyncio.run, ends quietly on Ctrl+C and on the cancel SIGTERM makes, and never calls uvloop.install; build_ssl_context for every MYSQL_SSL_MODE; and a TLS pool whose connection isn't encrypted stops the start and is closed.
+"""The faster runtime stack: discord.py doesn't find orjson; make_connector looks addresses up through aiodns by default, through threads with DNS_RESOLVER=threaded or when aiodns can't start; loop_factory picks uvloop only off Windows, with UVLOOP not 0 and uvloop installed; run_bot hands that loop to asyncio.run, ends quietly on Ctrl+C and on the cancel SIGTERM makes, and never calls uvloop.install; build_ssl_context for every MYSQL_SSL_MODE; and a TLS pool whose connection isn't encrypted stops the start and is closed.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_runtime_stack_check.py
@@ -6,6 +6,7 @@ Run from the WordCounter repo root:
 
 import ast
 import asyncio
+import importlib.util
 import inspect
 import os
 import pathlib
@@ -139,19 +140,26 @@ def runs():
         calls == {"entered": True, "token": "token", "connected": True, "closed": True},
         f"run_bot logs in and connects (reconnect on) inside `async with bot`, which closes it ({calls})",
     )
-    for error in (KeyboardInterrupt, asyncio.CancelledError):
+    cancelled = asyncio.CancelledError
+    for error, signalled in ((KeyboardInterrupt, False), (cancelled, True), (cancelled, False)):
+        stopped = Bot()
 
-        def raising(coro, loop_factory=None, error=error):
+        def raising(coro, loop_factory=None, bot=stopped, error=error, signalled=signalled):
             coro.close()
+            if signalled:
+                bot.stopping.set()
             raise error()
 
         with mock.patch.object(runtime.asyncio, "run", raising):
             try:
-                runtime.run_bot(Bot(), "t")
+                runtime.run_bot(stopped, "t")
                 quiet = True
             except BaseException:
                 quiet = False
-        check(quiet, f"{error.__name__} out of the run ends it quietly")
+        check(
+            quiet == (signalled or error is KeyboardInterrupt),
+            f"{error.__name__} out of the run {'ends it quietly' if quiet else 'is raised'} ({'a' if signalled else 'no'} signal asked for it)",
+        )
     code = code_of(runtime.run_bot)
     check(
         "sys.platform != 'win32'" in code
@@ -255,9 +263,9 @@ def runs():
             f"{signame} during a 30 s wait between logins ends the run at once and closes the bot ({took:.2f} s, {offline})",
         )
     check(
-        config._parse_pool_max("") == 8
-        and config._parse_pool_max("--5") == 8
-        and config._parse_pool_max("²") == 8
+        config._parse_pool_max("") == 4
+        and config._parse_pool_max("--5") == 4
+        and config._parse_pool_max("²") == 4
         and config._parse_pool_max("0") == 1
         and config._parse_pool_max("99") == 15
         and config._parse_pool_max("6") == 6,
@@ -439,10 +447,49 @@ async def tls_pools():
     check(stopped, "a misspelt MYSQL_SSL_MODE stops the start before any connection")
 
 
+def settings_with(**env):
+    """The settings module read again under these variables, as a copy of its own, so the shared one keeps its values. Returns the error when it can't be read."""
+    spec = importlib.util.spec_from_file_location("config_copy", config.__file__)
+    copy = importlib.util.module_from_spec(spec)
+    blank = dict.fromkeys(("WEB_PORT", "SERVER_PORT", "MYSQL_PORT", "ALLOWED_GUILDS"), "")
+    with mock.patch.dict(os.environ, blank | env):
+        try:
+            spec.loader.exec_module(copy)
+        except ValueError as error:
+            return types.SimpleNamespace(WEB_PORT=error, MYSQL_PORT=error, ALLOWED_GUILD_IDS=error)
+    return copy
+
+
+def numbers():
+    """A port or a server ID that isn't a plain number in range counts as not set, instead of stopping the start or being handed to the system."""
+    for wrong in ("abc", "²", "٣٣٠٦", "0", "65536", "99999", "-1", "80.5", "9" * 5000):
+        read = settings_with(WEB_PORT=wrong, MYSQL_PORT=wrong)
+        check(
+            (read.WEB_PORT, read.MYSQL_PORT) == (8080, 3306),
+            f"WEB_PORT and MYSQL_PORT set to {wrong[:8]} are 8080 and 3306 ({str(read.WEB_PORT)[:60]}, {str(read.MYSQL_PORT)[:60]})",
+        )
+    read = settings_with(WEB_PORT="99999", SERVER_PORT="9000", MYSQL_PORT=" 65535 ")
+    check(
+        (read.WEB_PORT, read.MYSQL_PORT) == (9000, 65535),
+        f"a WEB_PORT that can't be one leaves the host's SERVER_PORT, and a real port is used as it is ({read.WEB_PORT}, {read.MYSQL_PORT})",
+    )
+    read = settings_with(WEB_PORT="1", SERVER_PORT="9000")
+    check(read.WEB_PORT == 1, "WEB_PORT comes before SERVER_PORT")
+    ids = settings_with(ALLOWED_GUILDS=f"123,\t456\n, ², {'9' * 5000}, x,,789").ALLOWED_GUILD_IDS
+    check(
+        ids == [123, 456, 789],
+        f"ALLOWED_GUILDS skips what isn't a server ID, tabs and line ends trimmed ({str(ids)[:80]})",
+    )
+
+
 async def main():
-    check(discord.utils.HAS_ORJSON, "discord.py finds orjson")
+    check(
+        discord.utils.HAS_ORJSON is False,
+        "discord.py doesn't find orjson, so Discord's JSON goes through Python's own json (if this fails, run pip uninstall -y orjson: pip install -U leaves it behind)",
+    )
     await connectors()
     contexts()
+    numbers()
     await tls_pools()
 
 

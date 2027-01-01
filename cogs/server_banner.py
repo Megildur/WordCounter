@@ -1,6 +1,8 @@
 """The server banner: a 960 x 540 picture of the server's top members and totals that WordCounter keeps as the server's Discord banner, where the server turns it on with /banner or on the dashboard.
 
-Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both and, without them, marks the banner paused and sends nothing; it starts again by itself once both are back. Every UPDATE_SECONDS the loop looks at each enabled banner whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off: a 5xx or a network error waits longer each time, from FIRST_BACKOFF up to MAX_BACKOFF, a 429 waits RATE_LIMITED_WAIT, and a 403 pauses it like a lost permission. An error over one server's banner is logged, backs off the same way and leaves the other servers' banners alone. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar.
+Discord requires Server Boost Level 2 (the BANNER feature) and Manage Server permission to update a server banner. Each update checks both plus active tracking, pausing the banner if anything is missing and resuming automatically once restored. Every UPDATE_SECONDS, the loop checks enabled banners that are paused or due for refresh, fetches numbers via `cogs/utils/lookup.py`, and only uploads a new image when the fingerprint changes.
+
+Refusals back off from FIRST_BACKOFF up to MAX_BACKOFF; 429s wait RATE_LIMITED_WAIT (or Retry-After if longer), and 403s also pause the banner. Per-server errors back off that server alone, while outages (5xx, network errors or database failures) end the pass so they log once. Previews skip the boost/permission gates so servers below Level 2 can still see how the banner looks. Only current, counted members are shown (using server display names and avatars), counting only channels visible to @everyone.
 """
 
 from __future__ import annotations
@@ -8,8 +10,8 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from dataclasses import replace
-from typing import Any
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import discord
 from discord import app_commands
@@ -17,19 +19,29 @@ from discord.ext import commands, tasks
 
 from cogs.utils import background, cards, lookup, people, resilience
 from cogs.utils.components import (
+    ALREADY_ANSWERED,
     BRAND_COLOR,
-    AuthorOnlyView,
+    NEUTRAL_COLOR,
+    ManagerModal,
     acknowledge,
+    create_v2_view,
+    edit_shown,
     error_view,
     make_button,
     manager_check_error,
+    safe_name,
+    send_ephemeral,
 )
-from cogs.utils.resilience import NETWORK_ERRORS
+from cogs.utils.mysql import LostCommit
+from cogs.utils.redraw import RedrawnView
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.server_banner import (
     ACCENTS,
     BANNER_TIMEFRAMES,
     PAUSED_PERMISSION,
+    PAUSED_TRACKING,
     PER_BLOCK,
+    PUBLIC_NOTE,
     REFRESH_CHOICES,
     TEXT_METRICS,
     TITLE_MAX,
@@ -43,7 +55,9 @@ from cogs.utils.server_banner import (
     refresh_label,
     render,
     status_text,
+    title_note,
 )
+from cogs.utils.stored_data import Kind
 from cogs.utils.voice_time import duration
 
 log = logging.getLogger(__name__)
@@ -56,56 +70,87 @@ MAX_BACKOFF = 3600
 RATE_LIMITED_WAIT = 1800
 # Avatars kept in memory, by (user, avatar hash), so an unchanged banner doesn't download them again.
 MAX_FACES = 512
+# A preview reads the database, may fetch nine avatars and draws a picture, so the same one is given again for a moment, and only a few are made at a time.
+PREVIEW_SECONDS = 20
+PREVIEWS_AT_ONCE = 2
 BANNER_FILE = "wordcounter_banner.png"
 BLOCK_LABELS = {"text": "Text leaderboard", "voice": "Voice time", "overall": "Overall", "counters": "Server totals"}
+
+
+class Preview(NamedTuple):
+    until: float
+    settings: BannerSettings
+    png: bytes
 
 
 class ServerBanner(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._faces: OrderedDict[tuple[int, str], bytes | None] = OrderedDict()
-        # In memory only, by server: when the banner was last looked at (nothing after a refusal or an error, which its own wait times), and that wait (until when, how many in a row).
+        self._faces: OrderedDict[tuple[int, str], bytes] = OrderedDict()
+        self._fetching: dict[tuple[int, str], asyncio.Task[bytes | None]] = {}
+        # How many times data was deleted, so a banner drawn from before one isn't sent after it.
+        self._forgotten = 0
+        # In memory only, by server: when the banner was last looked at (nothing after a refusal or an error, which its wait in `_backoff` times).
         self._tried: dict[int, float] = {}
-        self._backoff: dict[int, tuple[float, int]] = {}
+        self._backoff = resilience.GuildBackoff(FIRST_BACKOFF, MAX_BACKOFF)
         self._busy: set[int] = set()
+        # The last preview of each server, and the ones being drawn, by server and settings.
+        self._previews: dict[int, Preview] = {}
+        self._previewing: dict[tuple[int, BannerSettings], asyncio.Task[bytes]] = {}
+        self._drawing = asyncio.Semaphore(PREVIEWS_AT_ONCE)
 
     async def cog_load(self) -> None:
         self.updates.start()
 
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.updates)
+        await background.close_all([*self._previewing.values(), *self._fetching.values()], "server banner preview")
 
-    def forget(self, target_id: int) -> None:
-        """Drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
-        for key in [key for key in self._faces if key[0] == target_id]:
-            del self._faces[key]
-        self._backoff.pop(target_id, None)
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
+        """Called by `stored_data.delete`: drops cached avatars for a deleted user or cached state for a deleted server, and queues banners for recheck on the next pass so a deleted member disappears right away instead of waiting for the refresh interval."""
+        self._forgotten += 1
+        for kept in (self._faces, self._fetching):
+            for key in [key for key in kept if key[0] == target_id]:
+                del kept[key]
+        self._backoff.clear(target_id)
         self._tried.clear()
+        # Any preview may show the person, also one that is being drawn.
+        self._previews.clear()
+        self._previewing.clear()
 
     def refresh_soon(self, guild_id: int) -> None:
-        """Looks at this server's banner on the next pass (after its settings changed)."""
+        """Looks at this server's banner on the next pass, and draws its next preview afresh (after its settings changed or its counts were reset)."""
         self._tried.pop(guild_id, None)
-        self._backoff.pop(guild_id, None)
+        self._backoff.clear(guild_id)
+        self._previews.pop(guild_id, None)
+        for key in [key for key in self._previewing if key[0] == guild_id]:
+            del self._previewing[key]
 
     async def _face(self, member: discord.Member) -> bytes | None:
         key = (member.id, member.display_avatar.key)
         if key in self._faces:
             self._faces.move_to_end(key)
             return self._faces[key]
-        face = await cards.avatar(member)
-        self._faces[key] = face
-        while len(self._faces) > MAX_FACES:
-            self._faces.popitem(last=False)
-        return face
+
+        def keep(face: bytes | None) -> None:
+            # An avatar that didn't arrive isn't kept, so the next banner asks for it again.
+            if face is None or member.id in self.bot.blacklisted:
+                return
+            self._faces[key] = face
+            while len(self._faces) > MAX_FACES:
+                self._faces.popitem(last=False)
+
+        return await self._shared(self._fetching, key, lambda: cards.avatar(member), keep)
 
     async def collect(self, guild: discord.Guild, settings: BannerSettings) -> tuple[BannerData, Faces]:
-        """What the banner shows now, from the same lookups as /count, over the banner's time frame in the server's time zone. Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time only where the server counts it. The Members total counts people, bots left out."""
+        """Gathers banner data using the same lookups as `/count` over the banner's time frame (days in the server's time zone, month in UTC). Because server banners are public, only channels visible to @everyone count. Excludes departed members, bots, ignored roles/members and banned users, and includes voice time (including in overall points) only when enabled. The Members total counts humans only."""
         rules = (await self.bot.db.get_rules(guild.id)).settings
         voice_on = rules.track_voice
+        channels = lookup.public_channels(guild)
 
-        def query(metric: str, view: str = "members") -> lookup.Query:
+        def query(metric: str, view: str) -> lookup.Query:
             return lookup.Query(
-                guild.id, metric, (), timeframe=settings.timeframe, view=view, utc_offset=rules.utc_offset
+                guild.id, metric, channels, timeframe=settings.timeframe, view=view, utc_offset=rules.utc_offset
             )
 
         members: dict[int, discord.Member] = {}
@@ -130,104 +175,157 @@ class ServerBanner(commands.Cog):
                     break
             return tuple(entries)
 
-        blocks: list[Block] = []
+        text = settings.text_metric
+        # Each panel's heading, what it ranks by and what its values are. Without voice time a member's points are their messages.
+        panels = []
         if settings.show_text:
-            result = await lookup.run(self.bot.db, query(settings.text_metric))
-            blocks.append(Block(TEXT_METRICS[settings.text_metric], top(result.rows, settings.text_metric)))
+            panels.append((TEXT_METRICS[text], text, text))
         if settings.show_voice and voice_on:
-            result = await lookup.run(self.bot.db, query("voice"))
-            blocks.append(Block("Voice time", top(result.rows, "voice")))
+            panels.append(("Voice time", "voice", "voice"))
         if settings.show_overall:
-            result = await lookup.overall(self.bot.db, query("messages"))
-            blocks.append(Block("Overall", top(result.rows, lookup.OVERALL)))
+            panels.append(("Overall", lookup.OVERALL if voice_on else "messages", lookup.OVERALL))
+        ranked = [metric for _, metric, _ in panels]
+        totals = ([text, "voice"] if voice_on else [text]) if settings.show_counters else []
+        # A ranking brings its total along, so each metric is read once, and all of them in one round trip.
+        needed = list(dict.fromkeys(ranked + totals))
+        results = await lookup.together(
+            self.bot.db, [query(metric, "members" if metric in ranked else "total") for metric in needed]
+        )
+        found = dict(zip(needed, results))
+        blocks = [Block(heading, top(found[metric].rows, shown_as)) for heading, metric, shown_as in panels]
         counters: list[tuple[str, str]] = []
         if settings.show_counters:
             counters.append(("Members", f"{people.guild_counts(guild).humans:,}"))
-            text_total = await lookup.run(self.bot.db, query(settings.text_metric, "total"))
-            counters.append((TEXT_METRICS[settings.text_metric], f"{text_total.total:,}"))
+            counters.append((TEXT_METRICS[text], f"{found[text].total:,}"))
             if voice_on:
-                voice_total = await lookup.run(self.bot.db, query("voice", "total"))
-                counters.append(("Voice time", duration(voice_total.total)))
+                counters.append(("Voice time", duration(found["voice"].total)))
         ids = list(members)
         pictures = await asyncio.gather(*(self._face(members[user_id]) for user_id in ids))
         data = BannerData(settings.heading(), tuple(blocks), tuple(counters), settings.accent)
         return data, Faces(dict(zip(ids, pictures)))
 
     async def picture(self, guild: discord.Guild, settings: BannerSettings) -> bytes:
-        """The banner as it would look now, without the Level 2 and permission checks: the preview."""
-        data, faces = await self.collect(guild, settings)
-        return await asyncio.to_thread(render, data, faces)
+        """The banner as it would look now, without the Level 2 and permission checks: the preview. It is kept for PREVIEW_SECONDS, and PREVIEWS_AT_ONCE are drawn at a time."""
+        kept = self._previews.get(guild.id)
+        if kept is not None and kept.settings == settings and resilience.clock() < kept.until:
+            return kept.png
 
-    def _wait(self, guild_id: int, now: float, seconds: float | None = None) -> None:
+        async def draw() -> bytes:
+            async with self._drawing:
+                data, faces = await self.collect(guild, settings)
+                return await asyncio.to_thread(render, data, faces)
+
+        def keep(png: bytes) -> None:
+            self._drop_old_previews()
+            self._previews[guild.id] = Preview(resilience.clock() + PREVIEW_SECONDS, settings, png)
+
+        return await self._shared(self._previewing, (guild.id, settings), draw, keep)
+
+    def _drop_old_previews(self) -> None:
+        now = resilience.clock()
+        self._previews = {guild_id: kept for guild_id, kept in self._previews.items() if now < kept.until}
+
+    async def _shared(
+        self, going: dict[Any, asyncio.Task[Any]], key: Any, make: Callable[[], Any], keep: Callable[[Any], None]
+    ) -> Any:
+        """Deduplicates concurrent `make` calls for the same `key`, passing the result to `keep` once done. If `key` is removed from `going` mid-flight (such as on data deletion), the result isn't cached and future callers rebuild it."""
+        task = going.get(key)
+        if task is None:
+            task = going[key] = asyncio.ensure_future(make())
+
+            def ended(finished: asyncio.Task[Any]) -> None:
+                # Read even when nobody waits any more, or asyncio logs the error as one nobody looked at.
+                failed = finished.cancelled() or finished.exception() is not None
+                if going.get(key) is not finished:
+                    return
+                del going[key]
+                if not failed:
+                    keep(finished.result())
+
+            task.add_done_callback(ended)
+        # Shielded, so one who goes away doesn't stop it for the others.
+        return await asyncio.shield(task)
+
+    def _wait(self, guild_id: int, seconds: float | None = None) -> None:
         """Backs a server's banner off after a refusal or an error, for `seconds` or a wait that doubles each time. It is tried again once that has passed, not at its refresh time, which can be a day away."""
         self._tried.pop(guild_id, None)
-        _, refusals = self._backoff.get(guild_id, (0.0, 0))
-        wait = seconds if seconds is not None else min(MAX_BACKOFF, FIRST_BACKOFF * 2**refusals)
-        self._backoff[guild_id] = (now + wait, refusals + 1)
+        self._backoff.fail(guild_id, seconds)
 
     async def update(self, guild: discord.Guild, row: Any) -> None:
-        """Brings one enabled banner up to date: pauses it when the server can't have one, and sends a new picture when what it shows changed."""
+        """Brings one enabled banner up to date: pauses it when the server can't have one, and sends a new picture when what it shows changed. Raises when Discord or the database can't be reached, for `updates` to wait and count the outage."""
         if guild.me is None:
             # A gap in the member cache, such as while a reconnect fills it: nothing says the permission was lost, so nothing is noted and the next pass looks again.
             return
-        now = time.time()
-        self._tried[guild.id] = now
+        self._tried[guild.id] = resilience.clock()
         reason = gate(guild)
+        if not reason and not await self.bot.db.has_tracking_enabled(guild.id):
+            reason = PAUSED_TRACKING
         if reason:
             if row.paused != reason:
                 await self.bot.db.note_banner_paused(guild.id, reason)
             return
+        forgotten = self._forgotten
         data, faces = await self.collect(guild, row.settings)
-        fingerprint = data.fingerprint()
-        if fingerprint == row.fingerprint and not row.paused:
+        # Record the fingerprint of what was actually drawn so a banner sent without a missing avatar re-uploads once the avatar loads, while an existing banner stays up during an avatar fetch failure.
+        fingerprint = data.drawn(faces).fingerprint()
+        if not row.paused and row.fingerprint in (fingerprint, data.fingerprint()):
             return
         png = await asyncio.to_thread(render, data, faces)
+        # Drawing takes a moment, in which the banner may have been turned off or changed, or shown somebody whose data was deleted.
+        saved = await self.bot.db.banner(guild.id)
+        if saved.settings != row.settings or self._forgotten != forgotten:
+            self._tried.pop(guild.id, None)
+            return
         try:
             await guild.edit(banner=png, reason="WordCounter server banner (/banner)")
         except discord.Forbidden:
-            await self.bot.db.note_banner_paused(guild.id, PAUSED_PERMISSION)
+            # Waits too: WordCounter's own list of its permissions can be out of date, and then nothing else holds the next try back.
+            self._wait(guild.id)
+            if row.paused != PAUSED_PERMISSION:
+                await self.bot.db.note_banner_paused(guild.id, PAUSED_PERMISSION)
             return
-        except discord.HTTPException as error:
-            if error.status == 429:
-                self._wait(guild.id, now, RATE_LIMITED_WAIT)
-            else:
-                self._wait(guild.id, now)
-            log.warning("Discord refused a server banner (status %s); trying again later", error.status)
+        except (discord.HTTPException, discord.RateLimited) as error:
+            limited = isinstance(error, discord.RateLimited) or error.status == 429
+            if not limited and resilience.is_transient_error(error):
+                raise
+            self._wait(guild.id, max(RATE_LIMITED_WAIT, resilience.retry_after(error)) if limited else None)
+            log.warning("Discord refused a server banner (%s); trying again later", error)
             return
-        except NETWORK_ERRORS as error:
-            self._wait(guild.id, now)
-            log.warning(
-                "Discord couldn't be reached for a server banner (%s); trying again later", type(error).__name__
-            )
-            return
-        await self.bot.db.note_banner_upload(guild.id, fingerprint, now)
+        await self.bot.db.note_banner_upload(guild.id, fingerprint, time.time())
         # Only once it is noted: a banner that went up but couldn't be noted is sent again, and that has to wait longer each time too.
-        self._backoff.pop(guild.id, None)
+        self._backoff.clear(guild.id)
 
-    def _due(self, row: Any, now: float) -> bool:
-        until, _ = self._backoff.get(row.guild_id, (0.0, 0))
-        if now < until:
+    def _due(self, row: Any) -> bool:
+        if not self._backoff.due(row.guild_id):
             return False
+        # A paused banner is looked at on every pass, so it starts again soon after what it lacked is back, and not at a refresh time that can be a day away.
+        if row.paused:
+            return True
         # A banner not looked at since the start, since its settings changed or since a refusal or an error it has waited out is due at once.
         last = self._tried.get(row.guild_id)
-        return last is None or now - last >= row.settings.refresh_minutes * 60
+        return last is None or resilience.clock() - last >= row.settings.refresh_minutes * 60
 
     @tasks.loop(seconds=UPDATE_SECONDS)
     @resilience.keep_running
     async def updates(self) -> None:
-        now = time.time()
-        for row in await self.bot.db.enabled_banners():
+        self._drop_old_previews()
+        rows = await self.bot.db.enabled_banners()
+        # Nothing is kept for a server that turned its banner off or that WordCounter has left.
+        here = {row.guild_id for row in rows if self.bot.get_guild(row.guild_id) is not None}
+        self._tried = {guild_id: looked for guild_id, looked in self._tried.items() if guild_id in here}
+        self._backoff.prune(here)
+        for row in rows:
             guild = self.bot.get_guild(row.guild_id)
             if guild is None or guild.unavailable or row.guild_id in self.bot.blacklisted or row.guild_id in self._busy:
                 continue
-            if not self._due(row, now):
+            if not self._due(row):
                 continue
             self._busy.add(row.guild_id)
             try:
                 await self.update(guild, row)
             except Exception as error:
                 # One server's trouble waits by itself and doesn't keep the banners after it from being looked at. An outage concerns them all, so it ends the pass and `keep_running` counts it.
-                self._wait(row.guild_id, now)
+                self._wait(row.guild_id)
                 if resilience.is_transient_error(error):
                     raise
                 log.exception("The banner of server %s couldn't be updated; trying again later", row.guild_id)
@@ -238,17 +336,11 @@ class ServerBanner(commands.Cog):
     async def _before_updates(self) -> None:
         await self.bot.wait_until_ready()
 
-    @commands.Cog.listener()
-    async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
-        # Back at Level 2: the paused banner goes up on the next pass instead of at its next refresh.
-        if "BANNER" in after.features and "BANNER" not in before.features:
-            self.refresh_soon(after.id)
-
     @app_commands.command(
         name="banner",
         description="Show the server's top members and totals as its Discord banner, updated by itself",
         extras={
-            "details": "Opens the server banner's settings privately. WordCounter draws a picture of the server's top members (by messages or words, by voice time and overall, each with their avatar and display name) and its totals, over a time frame you pick, and keeps it as the server's banner, updated every 15 minutes to once a day when the numbers change. Choose what it shows, the time frame, how often it updates, a colour and the title. Preview shows the picture now, even before the server can have a banner. Discord shows banners from Server Boost Level 2 (7 boosts); below it, or without Manage Server, the banner waits and starts again by itself. Members who left and the members and roles the server doesn't count aren't shown. Turning it on replaces the server's banner, and turning it off leaves the last one up. Only the person who opened it can press its buttons.",
+            "details": "Opens the server banner settings privately. WordCounter draws a banner of your server's top members (by messages or words, voice time and overall, with avatars and display names) alongside server totals for your chosen time frame, updating it every 15 minutes to once a day whenever numbers change. Pick what sections show, the time frame, update interval, accent colour and title. Preview renders the banner immediately even before your server can use banners. Discord requires Server Boost Level 2 (7 boosts) for server banners; if your server drops below that, loses Manage Server or pauses tracking, the banner pauses and resumes automatically once restored. Only channels @everyone can see count, since server banners are public, and former, ignored or role-excluded members are omitted. Turning it on replaces the server's banner, while turning it off leaves the current one up. Only the person who opened the panel can use its buttons.",
             "user_perms": ("Manage Server"),
             "bot_perms": "Manage Server, to change the banner (from Server Boost Level 2)",
         },
@@ -261,11 +353,15 @@ class ServerBanner(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         row = await self.bot.db.banner(interaction.guild.id)
-        panel = BannerPanel(self, interaction.guild, interaction.user.id, row.settings, row.uploaded_at)
+        tracking = await self.bot.db.has_tracking_enabled(interaction.guild.id)
+        voice_on = (await self.bot.db.get_rules(interaction.guild.id)).settings.track_voice
+        panel = BannerPanel(
+            self, interaction.guild, interaction.user.id, row.settings, row.uploaded_at, tracking, voice_on
+        )
         panel.message = await interaction.followup.send(view=panel, ephemeral=True, wait=True)
 
 
-class TitleModal(discord.ui.Modal, title="Banner title"):
+class TitleModal(ManagerModal, title="Banner title"):
     text = discord.ui.TextInput(
         label="Title (empty for the default)",
         required=False,
@@ -278,17 +374,16 @@ class TitleModal(discord.ui.Modal, title="Banner title"):
         self.panel = panel
         self.text.default = panel.settings.title
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        # The panel checks Manage Server when its button is pressed, and a modal can stay open long after that, so it is checked again when it is sent.
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
-        await self.panel.save(interaction, replace(self.panel.settings, title=self.text.value or ""), "Title saved.")
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
+        await self.panel.save(interaction, "Title saved.", title=self.text.value or "")
 
 
-class BannerPanel(AuthorOnlyView):
-    """The /banner settings: every change is saved at once and the panel redraws with what changed."""
+class BannerPanel(RedrawnView):
+    """The /banner settings: every change is saved at once, over what is saved by then, and the panel redraws with how the banner stands now."""
+
+    SHOWN = ("guild", "settings", "uploaded_at", "tracking", "voice_on", "banner")
+    # Whether a preview is being drawn, which takes a few seconds.
+    _previewing = False
 
     def __init__(
         self,
@@ -297,10 +392,12 @@ class BannerPanel(AuthorOnlyView):
         author_id: int,
         settings: BannerSettings,
         uploaded_at: float | None,
+        tracking: bool = True,
+        voice_on: bool = False,
     ) -> None:
-        super().__init__(author_id=author_id, needs_manager=True, timeout=600)
+        super().__init__(author_id=author_id, needs_manager=True)
         self.cog, self.guild, self.settings, self.uploaded_at = cog, guild, settings, uploaded_at
-        self.message: discord.WebhookMessage | None = None
+        self.tracking, self.voice_on = tracking, voice_on
         self.banner = ""
         self.build()
 
@@ -310,13 +407,16 @@ class BannerPanel(AuthorOnlyView):
         shows = [label for key, label in BLOCK_LABELS.items() if getattr(s, f"show_{key}")]
         lines = [
             "### Server banner",
-            status_text(self.guild, s, self.uploaded_at),
+            status_text(self.guild, s, self.uploaded_at, tracking=self.tracking),
             "",
             f"**Shows:** {', '.join(shows) or 'only the title'} · **Time frame:** {BANNER_TIMEFRAMES[s.timeframe]}",
             f"**Text leaderboard:** {TEXT_METRICS[s.text_metric]} · **Updates:** every {refresh_label(s.refresh_minutes)} · **Colour:** {ACCENTS[s.accent][0]}",
-            f"**Title:** {discord.utils.escape_markdown(s.heading())}",
+            f"**Title:** {safe_name(s.heading())}",
         ]
-        if s.show_voice:
+        if note := title_note(s.title):
+            lines.append(f"-# {note}")
+        lines.append(f"-# {PUBLIC_NOTE}")
+        if s.show_voice and not self.voice_on:
             lines.append("-# Voice time shows once the server counts it (/settings > Voice Time).")
         if not s.enabled:
             lines.append(f"-# {TURN_ON_NOTE}")
@@ -329,7 +429,7 @@ class BannerPanel(AuthorOnlyView):
                 make_button(
                     "Turn off" if s.enabled else "Turn on",
                     discord.ButtonStyle.danger if s.enabled else discord.ButtonStyle.success,
-                    self._toggle,
+                    self._turn(not s.enabled),
                 ),
                 make_button("Preview", discord.ButtonStyle.primary, self._preview),
                 make_button("Title", discord.ButtonStyle.secondary, self._title),
@@ -344,7 +444,7 @@ class BannerPanel(AuthorOnlyView):
                 for key, label in BLOCK_LABELS.items()
             ],
         )
-        shows_select.callback = self._shows
+        shows_select.callback = self._choose_shows({key: getattr(s, f"show_{key}") for key in BLOCK_LABELS})
         container.add_item(discord.ui.ActionRow(shows_select))
         for name, options, current, label in (
             ("timeframe", BANNER_TIMEFRAMES, s.timeframe, "Time frame"),
@@ -366,36 +466,94 @@ class BannerPanel(AuthorOnlyView):
             )
             select.callback = self._choose(name, select)
             container.add_item(discord.ui.ActionRow(select))
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.ActionRow(make_button("Close", callback=self._close)))
         self.add_item(container)
 
-    async def save(self, interaction: discord.Interaction, settings: BannerSettings, done: str) -> None:
+    async def save(self, interaction: discord.Interaction, done: str, **changes: Any) -> None:
+        """Saves the settings named and shows the panel as things stand then, with `done` on it. Controls used at the same moment take turns."""
         await acknowledge(interaction, "a banner settings change")
+        async with self._update_lock:
+            shown = await self._saved(changes, done)
+            if not self.is_finished():
+                await self._put_up(interaction, shown)
+                return
+        # A change that finished, or a form that was sent, after the panel ended. Drawing the panel again would put buttons up that nobody listens to.
+        await send_ephemeral(interaction, create_v2_view("Server banner", shown["banner"]))
+
+    async def _saved(self, changes: dict[str, Any], done: str) -> dict[str, Any]:
+        """Saves the changes and returns what the panel shows after it."""
+        db, guild_id = self.cog.bot.db, self.guild.id
         try:
-            self.settings = await self.cog.bot.db.save_banner_settings(self.guild.id, settings)
-            self.cog.refresh_soon(self.guild.id)
-            self.banner = done
-        except Exception as error:
-            log.warning("Couldn't save banner settings: %s", error)
-            self.banner = "That couldn't be saved. Try again in a moment."
-        self.build()
-        await interaction.edit_original_response(view=self)
+            tracking = await db.has_tracking_enabled(guild_id)
+            voice_on = (await db.get_rules(guild_id)).settings.track_voice
+            row = await db.change_banner_settings(guild_id, **changes)
+        except LostCommit as error:
+            log.warning("The answer to saving banner settings was lost: %s", error)
+            self.cog.refresh_soon(guild_id)
+            # The panel goes on showing the settings from before, which may not be the ones that are saved.
+            return {
+                "banner": "The database didn't answer, so that may or may not have been saved. Use /banner again to see before you change anything else."
+            }
+        except Exception:
+            log.warning("Couldn't save banner settings", exc_info=True)
+            return {"banner": "That couldn't be saved. Try again in a moment."}
+        self.cog.refresh_soon(guild_id)
+        return {
+            # A reconnect replaces the server's object, and the old one no longer hears of its boosts and permissions.
+            "guild": self.cog.bot.get_guild(guild_id) or self.guild,
+            "settings": row.settings,
+            "uploaded_at": row.uploaded_at,
+            "tracking": tracking,
+            "voice_on": voice_on,
+            "banner": done,
+        }
 
-    async def _toggle(self, interaction: discord.Interaction) -> None:
-        on = not self.settings.enabled
-        done = "The banner is on." if on else "The banner is off. The last one stays up until someone changes it."
-        await self.save(interaction, replace(self.settings, enabled=on), done)
+    def not_shown(self, shown: dict[str, Any]) -> discord.ui.LayoutView:
+        text = f"{shown['banner']} Discord didn't accept the change to this panel, though, so it still shows what was set before."
+        return create_v2_view("Server banner", text)
 
-    async def _shows(self, interaction: discord.Interaction) -> None:
-        picked = set(interaction.data.get("values", []))
-        changes = {f"show_{key}": key in picked for key in BLOCK_LABELS}
-        await self.save(interaction, replace(self.settings, **changes), "Saved what the banner shows.")
+    async def _close(self, interaction: discord.Interaction) -> None:
+        await acknowledge(interaction, "a press on Close in the banner settings")
+        async with self._update_lock:
+            if self.is_finished():
+                return
+            closed = create_v2_view(
+                "Server banner closed", "Run /banner to open its settings again.", color=NEUTRAL_COLOR
+            )
+            try:
+                await edit_shown(interaction, closed, self.message)
+            except DISCORD_REST_ERRORS as error:
+                log.warning("Discord refused to close the banner settings: %s", error)
+                await send_ephemeral(interaction, error_view("Discord didn't accept that. Try again in a moment."))
+                return
+            self.stop()
+
+    def _turn(self, on: bool):
+        """Callback that turns the banner on or off explicitly (idempotent even on double-clicks instead of toggling current state)."""
+
+        async def callback(interaction: discord.Interaction) -> None:
+            done = "The banner is on." if on else "The banner is off. The last one stays up until someone changes it."
+            await self.save(interaction, done, enabled=on)
+
+        return callback
+
+    def _choose_shows(self, shown: dict[str, bool]):
+        """The menu of what the banner shows, which stood at `shown` when it was drawn. Only what was picked or taken away in it is saved."""
+
+        async def choose_shows(interaction: discord.Interaction) -> None:
+            picked = set(interaction.data.get("values", []))
+            changes = {f"show_{key}": key in picked for key, was in shown.items() if was != (key in picked)}
+            await self.save(interaction, "Saved what the banner shows.", **changes)
+
+        return choose_shows
 
     def _choose(self, name: str, select: discord.ui.Select):
         async def callback(interaction: discord.Interaction) -> None:
             value: Any = select.values[0]
             if name == "refresh_minutes":
                 value = int(value)
-            await self.save(interaction, replace(self.settings, **{name: value}), "Saved.")
+            await self.save(interaction, "Saved.", **{name: value})
 
         callback.__name__ = f"choose_{name}"
         return callback
@@ -404,16 +562,30 @@ class BannerPanel(AuthorOnlyView):
         await interaction.response.send_modal(TitleModal(self))
 
     async def _preview(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if self._previewing:
+            await send_ephemeral(interaction, create_v2_view("Server banner", "The preview is already on its way."))
+            return
+        self._previewing = True
+        try:
+            await self._send_preview(interaction)
+        finally:
+            self._previewing = False
+
+    async def _send_preview(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.HTTPException as error:
+            # Discord heard the answer although it said otherwise, or the press is too old to be answered at all, also with a picture.
+            if error.code != ALREADY_ANSWERED:
+                log.info("Couldn't answer a press on Preview: %s", error)
+                return
         try:
             png = await self.cog.picture(self.guild, self.settings)
-        except Exception as error:
-            log.warning("Couldn't draw a banner preview: %s", error)
-            await interaction.followup.send(
-                view=error_view("The preview couldn't be drawn. Try again in a moment."), ephemeral=True
-            )
+        except Exception:
+            log.warning("Couldn't draw a banner preview", exc_info=True)
+            await send_ephemeral(interaction, error_view("The preview couldn't be drawn. Try again in a moment."))
             return
-        view = discord.ui.LayoutView()
+        view = discord.ui.LayoutView(timeout=None)
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         container.add_item(
             discord.ui.TextDisplay(
@@ -422,7 +594,16 @@ class BannerPanel(AuthorOnlyView):
         )
         container.add_item(cards.gallery(BANNER_FILE, "A preview of the server banner"))
         view.add_item(container)
-        await interaction.followup.send(view=view, file=cards.picture_file(png, BANNER_FILE), ephemeral=True)
+        try:
+            await interaction.followup.send(view=view, file=cards.picture_file(png, BANNER_FILE), ephemeral=True)
+        except DISCORD_REST_ERRORS as error:
+            log.warning("Couldn't send a banner preview: %s", error)
+            why = (
+                "Discord doesn't let WordCounter send pictures here. It needs Attach Files in this channel; the dashboard's Server banner page has the preview too."
+                if isinstance(error, discord.Forbidden)
+                else "Discord didn't accept the preview. Try again in a moment."
+            )
+            await send_ephemeral(interaction, error_view(why))
 
 
 async def setup(bot: commands.Bot) -> None:

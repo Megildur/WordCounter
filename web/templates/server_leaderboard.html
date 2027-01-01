@@ -1,5 +1,6 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}Leaderboard, {{ guild.name }}, WordCounter{% endblock %}
 
 {% block server_content %}
 <div class="toolbar">
@@ -12,33 +13,33 @@
 </div>
 {% if channel_gone %}{{ ui.gone_channel("This is the whole server's leaderboard instead.") }}{% endif %}
 
-<h2 class="subhead display">{{ labels[metric] }} in {{ channel_label or "the whole server" }}</h2>
+<h2 class="subhead display">{{ labels[metric] }} in {% if channel_label %}<bdi>{{ channel_label }}</bdi>{% else %}the whole server{% endif %}</h2>
 
 {% if metric == "keywords" %}
   {% for leader in keyword_leaders %}
     <section class="panel" aria-labelledby="kw-{{ loop.index }}">
-      <h3 id="kw-{{ loop.index }}" class="cmd__name">{{ leader.keyword }}</h3>
+      <h3 id="kw-{{ loop.index }}" class="cmd__name"><bdi>{{ leader.keyword }}</bdi></h3>
       <div class="table-wrap panel__body">
         <table class="table">
-          <caption class="sr-only">Who says {{ leader.keyword }} most</caption>
+          <caption class="sr-only">Who says <bdi>{{ leader.keyword }}</bdi> most</caption>
           <thead><tr><th scope="col" class="rank">#</th><th scope="col">Member</th><th scope="col" class="num">Times</th></tr></thead>
           <tbody>
             {% for row in leader.rows %}
               <tr>
                 <td class="rank">{{ row.rank }}</td>
-                <td>{{ ui.member_cell(guild.id, row) }}</td>
+                <th scope="row">{{ ui.member_cell(guild.id, row) }}</th>
                 <td class="num">{{ row.count|num }}</td>
               </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
-      {% if leader.total > leader.rows|length %}<p class="form-hint">Top {{ leader.rows|length }} of {{ leader.total|num }} members.</p>{% endif %}
+      {% if leader.total is none %}<p class="form-hint">Top {{ leader.rows|length }} members.</p>{% elif leader.total > leader.rows|length %}<p class="form-hint">Top {{ leader.rows|length }} of {{ leader.total|num }} members.</p>{% endif %}
     </section>
   {% else %}
     <div class="empty">
-      <p class="empty__title">No keyword use recorded yet.</p>
-      <p>Add keywords in Settings and they're counted from then on.</p>
+      <p class="empty__title">No keywords to show.</p>
+      <p>Only the keywords on the <a class="link" href="/dashboard/{{ guild.id }}/keywords">Keywords</a> page show here, once someone uses one. A keyword you add is counted from then on.</p>
     </div>
   {% endfor %}
 {% elif rows %}
@@ -50,41 +51,39 @@
         {% for row in rows %}
           <tr>
             <td class="rank">{{ row.rank }}</td>
-            <td>{{ ui.member_cell(guild.id, row) }}</td>
+            <th scope="row">{{ ui.member_cell(guild.id, row) }}</th>
             <td class="num">{{ row.amount }}</td>
           </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
-  <div class="pager">
-    <span>{{ ui.counted(total, "member") }} &middot; page {{ page }} of {{ pages }}</span>
-    <span class="form-actions">
-      {% if page > 1 %}<a class="btn btn--sm btn--ghost" href="{{ leaderboard_url(guild.id, metric, channel_id, page - 1) }}">Previous</a>{% endif %}
-      {% if page < pages %}<a class="btn btn--sm btn--ghost" href="{{ leaderboard_url(guild.id, metric, channel_id, page + 1) }}">Next</a>{% endif %}
-    </span>
-  </div>
+  {{ ui.pager(total, page, pages, leaderboard_url(guild.id, metric, channel_id, page - 1) if page > 1, leaderboard_url(guild.id, metric, channel_id, page + 1) if page < pages, {"metric": metric, "channel": channel_id}) }}
+  {% if rank_limit %}<p class="form-hint">Only the first {{ rank_limit|num }} members are ranked.</p>{% endif %}
 {% else %}
   <div class="empty">
     <p class="empty__title">Nothing recorded yet.</p>
-    <p>Counts show up here as soon as tracked channels get messages.</p>
+    <p>{% if off %}{{ ui.ticks(off) }}{% else %}Counts show up here as soon as tracked channels get {% if metric == "voice" %}people in voice{% else %}messages{% endif %}.{% endif %}</p>
   </div>
 {% endif %}
+{% if left_unranked %}<p class="form-hint">Members who left the server aren't ranked.</p>{% endif %}
 
 {% if history %}
-  <h2 class="subhead display section-gap">Monthly history for {{ channel_label }}</h2>
+  {% set spoken = history|sum(attribute=6) > 0 %}
+  <h2 class="subhead display section-gap">Monthly history for <bdi>{{ channel_label }}</bdi></h2>
   <div class="table-wrap">
     <table class="table">
-      <caption class="sr-only">Monthly history for {{ channel_label }}</caption>
-      <thead><tr><th scope="col">Month</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th></tr></thead>
+      <caption class="sr-only">Monthly history for <bdi>{{ channel_label }}</bdi></caption>
+      <thead><tr><th scope="col">Month</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th>{% if spoken %}<th scope="col" class="num">Voice time</th>{% endif %}</tr></thead>
       <tbody>
-        {% for year, month, words, messages, attachments, emojis in history %}
+        {% for year, month, words, messages, attachments, emojis, seconds in history %}
           <tr>
             <th scope="row">{{ month_name(month) }} {{ year }}</th>
             <td class="num">{{ words|num }}</td>
             <td class="num">{{ messages|num }}</td>
             <td class="num">{{ attachments|num }}</td>
             <td class="num">{{ emojis|num }}</td>
+            {% if spoken %}<td class="num">{{ seconds|duration }}</td>{% endif %}
           </tr>
         {% endfor %}
       </tbody>

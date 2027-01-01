@@ -4,18 +4,19 @@ Draws the leaderboard podium, the /stats card, the swear jar card and the live s
 """
 
 from __future__ import annotations
-import asyncio
 from collections import OrderedDict
 import io
 import logging
 import math
 import re
 import threading
+import unicodedata
 from pathlib import Path
 from collections.abc import Sequence
-import aiohttp
 import discord
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from cogs.utils import http
+from cogs.utils.discord_shims import cdn_asset_url
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,8 @@ ORANGE_LIT = (255, 176, 102)
 GOLD = (253, 230, 138)
 PINK = (252, 165, 165)
 AVATAR_WAIT = 1.5
+# A still avatar of 256 pixels a side is 256 KB before it is even compressed, so anything near this isn't one.
+AVATAR_MAX_BYTES = 2 * 1024 * 1024
 
 PODIUM_FILE = "wordcounter_podium.png"
 STATS_FILE = "wordcounter_stats.png"
@@ -57,9 +60,12 @@ BOT_STATS_TILES_AT = (87, 23)
 BOT_STATS_TITLE = (89, 5)
 LIVE_GREEN = (34, 197, 94)
 
-# Whether the font has a glyph for a character, per (bold, character). Stops growing at 5000 entries.
-_glyphs: dict[tuple[bool, str], bool] = {}
+# Whether the font has a glyph for a character, per (bold, character), for the GLYPHS_KEPT asked about last.
+_glyphs: OrderedDict[tuple[bool, str], bool] = OrderedDict()
+GLYPHS_KEPT = 5000
 _glyph_lock = threading.Lock()
+# Control and formatting characters, half pairs and private-use ones, which nobody is meant to see. The font has marks for some, such as the joiner that holds 👩‍💻 together.
+UNSEEN = ("Cc", "Cf", "Cs", "Co")
 _base_images: dict[str, Image.Image] = {}
 _scaled_images: dict[str, Image.Image] = {}
 _image_lock = threading.Lock()
@@ -130,24 +136,31 @@ def _has_glyph(bold: bool, char: str) -> bool:
     key = (bold, char)
     with _glyph_lock:
         cached = _glyphs.get(key)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            _glyphs.move_to_end(key)
+            return cached
     if char.isspace():
         result = True
+    elif unicodedata.category(char) in UNSEEN:
+        result = False
     else:
         face = font(bold, 48)
+        if unicodedata.category(char).startswith("M"):
+            # Raqm, where Pillow has it, draws a dotted circle under an accent or other mark on its own, so one the font lacks would look like one it has.
+            face = face.font_variant(layout_engine=ImageFont.Layout.BASIC)
         pixels = _glyph(face, char)
         # A character the font lacks is drawn as the same placeholder box that U+FFFF gets, so a glyph that matches that box counts as missing.
         result = pixels[0] != (0, 0) and pixels != _missing_glyph(bold)
     with _glyph_lock:
-        if len(_glyphs) < 5000:
-            _glyphs[key] = result
+        _glyphs[key] = result
+        while len(_glyphs) > GLYPHS_KEPT:
+            _glyphs.popitem(last=False)
     return result
 
 
 def drawable(text: str, bold: bool = True) -> str:
-    """Returns the text without characters the card font can't draw, such as emoji, with runs of spaces collapsed. The result can be empty, and the callers that draw a name then use a default."""
-    kept = "".join(char for char in text if _has_glyph(bold, char))
+    """Returns the text without characters the card font can't draw, such as emoji, with runs of spaces collapsed. A letter typed as a base and a separate accent becomes the one letter the font has for both. The result can be empty, and the callers that draw a name then use a default."""
+    kept = "".join(char for char in unicodedata.normalize("NFC", text) if _has_glyph(bold, char))
     return re.sub(r"\s+", " ", kept).strip()
 
 
@@ -162,26 +175,83 @@ def fit_font(text: str, bold: bool, start: int, minimum: int, width: int) -> tup
     face = font(bold, minimum)
     if face.getlength(text) <= width:
         return face, text
-    while text and face.getlength(text + "...") > width:
-        text = text[:-1]
-    return face, text.rstrip() + "..."
+    # The longest start that fits lies between these two, and halving finds it in a few measurements however long the text is.
+    fits, too_long = 0, len(text)
+    while too_long - fits > 1:
+        middle = (fits + too_long) // 2
+        if face.getlength(text[:middle] + "...") <= width:
+            fits = middle
+        else:
+            too_long = middle
+    return face, text[:fits].rstrip() + "..."
+
+
+# The kinds of picture that websites and Discord send. Pillow unpacks some others, icon files among them, as it opens them, before their size can be checked.
+WEB_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "AVIF")
+
+
+def webp_size(data: bytes) -> tuple[int, int] | None:
+    """(width, height) that a WebP file's first bytes give, or None when they aren't a WebP's. Pillow sets memory aside for the whole picture as it opens a WebP, so its size has to be known before that. Botzilla's PixelArt.webp_size is the same."""
+    if len(data) < 30 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    kind = data[12:16]
+    if kind == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+        # The top two bits of each number are a scale for showing it, not part of the size.
+        return int.from_bytes(data[26:28], "little") & 0x3FFF, int.from_bytes(data[28:30], "little") & 0x3FFF
+    if kind == b"VP8L":
+        bits = int.from_bytes(data[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if kind == b"VP8X":
+        return int.from_bytes(data[24:27], "little") + 1, int.from_bytes(data[27:30], "little") + 1
+    return None
+
+
+def open_image(
+    data: bytes | None, *, max_pixels: int = 16_000_000, max_side: int = 8192, exif: bool = True
+) -> Image.Image | None:
+    """A picture that came from outside, unpacked as RGBA and turned upright (`exif`), or None when it can't be read or is over the limits. An animated one gives its first frame. Botzilla's PixelArt.open_image does the same.
+
+    The size is checked before anything is unpacked: a file of a few kilobytes can hold a picture that takes hundreds of megabytes of memory.
+    """
+    if not data:
+        return None
+
+    def too_big(width: int, height: int) -> bool:
+        if max(width, height) <= max_side and width * height <= max_pixels:
+            return False
+        log.debug("Left out a picture of %s x %s", width, height)
+        return True
+
+    try:
+        if (size := webp_size(data)) and too_big(*size):
+            return None
+        with Image.open(io.BytesIO(data), formats=WEB_FORMATS) as picture:
+            if too_big(*picture.size):
+                return None
+            picture.load()
+            if exif:
+                try:
+                    ImageOps.exif_transpose(picture, in_place=True)
+                except Exception:
+                    log.debug("Could not read which way up a picture goes", exc_info=True)
+            return picture.convert("RGBA")
+    except Exception:
+        log.debug("Could not read a picture", exc_info=True)
+        return None
 
 
 def square_picture(data: bytes | None, size: int) -> Image.Image:
-    """Crops an avatar to a size by size square, using the first frame of an animated one. A missing or unreadable picture becomes a plain navy tile."""
-    if data:
-        try:
-            with Image.open(io.BytesIO(data)) as picture:
-                picture.seek(0)
-                return ImageOps.fit(picture.convert("RGBA"), (size, size), Image.Resampling.LANCZOS)
-        except Exception:
-            log.debug("Could not read an avatar", exc_info=True)
-    return Image.new("RGBA", (size, size), NAVY + (255,))
+    """Crops an avatar to a size by size square, using the first frame of an animated one. A missing, unreadable or oversized picture becomes a plain navy tile."""
+    picture = open_image(data)
+    if picture is None:
+        return Image.new("RGBA", (size, size), NAVY + (255,))
+    return ImageOps.fit(picture, (size, size), Image.Resampling.LANCZOS)
 
 
 def png_bytes(card: Image.Image) -> bytes:
     out = io.BytesIO()
-    card.convert("RGB").save(out, "PNG", optimize=True)
+    # `optimize` packs a card five times slower to make it about 3% smaller.
+    card.convert("RGB").save(out, "PNG", compress_level=6)
     return out.getvalue()
 
 
@@ -209,13 +279,16 @@ def gallery(filename: str, description: str) -> discord.ui.MediaGallery:
 
 
 async def avatar(user: discord.abc.User | None, size: int = 128) -> bytes | None:
-    """Returns the bytes of a user's avatar image as PNG, or None when there is no user, Discord answers with an HTTP/network error, or the download takes longer than AVATAR_WAIT seconds. The card draws a plain tile when it gets None."""
+    """Fetches a static PNG avatar for a user, or returns None if the user is missing, the fetch exceeds `AVATAR_WAIT` or the response exceeds `AVATAR_MAX_BYTES` (cards draw a plain tile on None)."""
     if user is None:
         return None
-    try:
-        return await asyncio.wait_for(user.display_avatar.with_format("png").with_size(size).read(), AVATAR_WAIT)
-    except TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError, ValueError:
-        return None
+    status, data = await http.get_bytes(
+        cdn_asset_url(user.display_avatar, fmt="png", size=size),
+        timeout=AVATAR_WAIT,
+        max_bytes=AVATAR_MAX_BYTES,
+        allowed_content_types=("image/",),
+    )
+    return data if status == 200 else None
 
 
 def _label(
@@ -256,6 +329,7 @@ def stats_card(
     """Draws a member's stats card and returns PNG bytes: their avatar, name and the server's name, the word count on the flip counter, and chips for messages, attachments and emojis."""
     small = _base_image("stats.png")
     digits = _base_image("digits.png")
+    words, messages, attachments, emojis = (max(count, 0) for count in (words, messages, attachments, emojis))
     # The flip counter has STATS_DIGITS digits, so a bigger word count shows as all nines.
     shown = str(min(words, 10**STATS_DIGITS - 1)).rjust(STATS_DIGITS, "0")
     for i, digit in enumerate(shown):

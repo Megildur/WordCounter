@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
+from cogs.utils.server_settings import AnalysisState  # noqa: E402
 from web import core  # noqa: E402
 
 FAILS = []
@@ -81,22 +82,29 @@ def main() -> None:
             "decoration_url": None,
             "status": None,
             "status_label": "",
-            "activity": None,
+            "tag": "MEG",
+            "custom_status": "Counting",
+            "listening": None,
             "invite_url": "https://discord.gg/example",
         },
+        "command_count": 20,
     }
     index_html = core.ENV.get_template("index.html").render(**base_ctx)
     check(
         f"/static/img/botzilla.webp?v={core.ENV.globals['icon_version']}" in index_html,
         "index.html cache-busts botzilla.webp with icon_version",
     )
+    for what in ("/count", "Voice time", "Analytics page", "All 20 commands"):
+        check(what in index_html, f"the home page names {what}")
+    about = re.search(r'<meta name="description" content="([^"]+)">', index_html)[1]
+    check(50 < len(about) <= 160, f"a search result shows the whole description ({len(about)} characters)")
     check(index_html.count('aria-label="Main"') == 1, "Only one nav landmark uses aria-label='Main'")
     check(
-        'class="mobile-menu__main" aria-label="Mobile menu"' in index_html,
+        index_html.count('<nav aria-label="Mobile menu">') == 1,
         "Mobile nav uses distinct aria-label='Mobile menu'",
     )
     check(
-        'Support server<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg><span class="sr-only">(opens in a new tab)</span>'
+        'Support server<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg><span class="sr-only"> (opens in a new tab)</span>'
         in index_html,
         "Mobile Support server link includes sr-only new-tab notice",
     )
@@ -110,13 +118,13 @@ def main() -> None:
         "streak": 1,
         "best": 1,
         "swears": 1,
-        "days_to_clear": 1,
+        "days_to_clear": "1",
         "spam_until": None,
         "spam_note": "",
         "week": "$0.25",
         "unit": "$0.25",
     }
-    jar_two = {**jar_one, "streak": 2, "best": 5, "days_to_clear": 3}
+    jar_two = {**jar_one, "streak": 2, "best": 5, "days_to_clear": "3"}
     html_one = str(macros.jar_panel(jar_one, "Alex's"))
     html_two = str(macros.jar_panel(jar_two, "Alex's"))
     check(
@@ -146,6 +154,35 @@ def main() -> None:
         "member_cell falls back to '?' when name is empty",
     )
 
+    check("<bdi>43</bdi></a>" in cell_empty, "and its link still has something to read out")
+    check(">?</span>" in str(macros.server_icon({"name": "", "icon_url": None})), "so does a server without a name")
+
+    for text, wanted in (
+        ("Use `/settings` or `/count`.", "Use <code>/settings</code> or <code>/count</code>."),
+        ("Use `/settings", "Use `/settings"),
+        ("`<b>`", "<code>&lt;b&gt;</code>"),
+        ("", ""),
+    ):
+        got = str(macros.ticks(text))
+        check(got == wanted, f"ticks({text!r}) is {wanted!r} ({got!r})")
+
+    options = [{"id": 1, "label": "One", "checked": True}, {"id": 2, "label": "Two"}]
+    groups = [{"label": None, "options": options}]
+    wrong = str(macros.picklist("channel", groups, "Channels", hint="Up to 25.", error="Pick again."))
+    check("aria-invalid" not in wrong and "has-error" in wrong, "a list that is wrong is marked without aria-invalid")
+    check(
+        'aria-describedby="help-channel err-channel"' in wrong and 'id="help-channel">Up to 25.' in wrong,
+        "and is described by its hint and its problem",
+    )
+    check(wrong.count(" checked") == 1, "only the option that is ticked is")
+    one = str(macros.picklist("channel", groups[:0], "Channels", kind="radio", selected=2, id="goal-channel"))
+    check('id="err-goal-channel"' in one and 'data-field="channel"' in one, "a second list of a name has its own ids")
+    check("Nothing to pick yet." in one, "and a list of nothing says so")
+    plain = [{"label": None, "options": [{"id": 1, "label": "One"}, {"id": 2, "label": "Two"}]}]
+    for selected in (2, "2", [2]):
+        radios = str(macros.picklist("channel", plain, "Channel", kind="radio", selected=selected))
+        check('value="2" checked' in radios and radios.count(" checked") == 1, f"selected={selected!r} ticks that one")
+
     # Render server_member.html without avatar_url
     member_html = core.ENV.get_template("server_member.html").render(
         **{
@@ -163,8 +200,7 @@ def main() -> None:
             },
             "analyzed": True,
             "jar": None,
-            "running": False,
-            "busy": False,
+            "analysis": AnalysisState(running=False),
             "reset_menu": {"current": "Every channel", "selected": None, "groups": []},
         }
     )

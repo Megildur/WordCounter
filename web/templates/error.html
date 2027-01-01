@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ title }}, WordCounter{% endblock %}
+{% block og_title %}{{ title }}, WordCounter{% endblock %}
+{% block meta_description %}{% if code == 404 %}This page doesn't exist. Head back to WordCounter's home page or browse every command.{% else %}WordCounter couldn't show this page. Head back to the home page or try again in a moment.{% endif %}{% endblock %}
 {% block robots %}<meta name="robots" content="noindex">{% endblock %}
 
 {% block content %}
@@ -7,13 +9,14 @@
 <div class="page">
   <div class="wrap wrap--mid lost">
     <img class="pixel-art lost__picture" src="/static/img/pixel/lost.png?v={{ pixel_version }}" alt="WordCounter floating above Earth with 404 on its flip display and a question mark in a chat bubble beside it" width="160" height="100" decoding="async">
-    <div class="lost__copy">
+    <div>
       <p class="eyebrow">Error 404</p>
       <h1 class="page-title display">Not in the archive</h1>
-      <p class="page-lede">WordCounter checked every shelf and couldn't find this page. The address may be mistyped, or the page has moved.</p>
+      <p class="page-lede">WordCounter checked every shelf. {{ message }}</p>
       <div class="lost__links">
-        <a class="btn btn--primary" href="/">Back to the home page</a>
-        <a class="btn btn--ghost" href="/commands">Browse the commands</a>
+        <a href="/" class="btn btn--primary">Back to the home page</a>
+        {% if user %}<a href="/dashboard" class="btn btn--ghost">Dashboard</a>{% endif %}
+        <a href="/commands" class="btn btn--ghost">Browse the commands</a>
       </div>
     </div>
   </div>
@@ -27,7 +30,8 @@
       <p class="page-lede">{{ message }}</p>
     </header>
     <div class="form-actions">
-      <a href="/" class="btn btn--primary">Go home</a>
+      {% if again %}<a href="" class="btn btn--primary">Try again</a>{% endif %}
+      <a href="/" class="btn {{ 'btn--ghost' if again else 'btn--primary' }}">Back to the home page</a>
       {% if user %}<a href="/dashboard" class="btn btn--ghost">Dashboard</a>{% endif %}
     </div>
   </div>

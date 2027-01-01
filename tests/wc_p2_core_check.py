@@ -11,12 +11,11 @@ import discord
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from aiohttp.test_utils import make_mocked_request  # noqa: E402
 from cogs.analyze_chat import AnalysisCancelled, AnalyzeChat, AnalyzeConfirmView, LiveCoverage, Progress  # noqa: E402
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils.components import code_span  # noqa: E402
-from web.dashboard import settings_action  # noqa: E402
+from cogs.utils.rules import Author, ServerRules  # noqa: E402
 
 
 def _text_dumps(view: discord.ui.LayoutView) -> str:
@@ -31,7 +30,7 @@ def _text_dumps(view: discord.ui.LayoutView) -> str:
     return "\n".join(parts)
 
 
-async def test_keywords_budget_and_web() -> None:
+async def test_keywords_budget() -> None:
     bot = MagicMock()
     bot.db = MagicMock()
     guild = MagicMock(spec=discord.Guild)
@@ -39,7 +38,8 @@ async def test_keywords_budget_and_web() -> None:
     guild.name = "TestGuild"
     guild.icon = None
 
-    long_keywords = [f"keyword_{i:03d}" for i in range(250)]  # > 2000 chars joined
+    long_keywords = [f"keyword_{i:03d}" for i in range(350)]  # > 4000 chars joined
+    bot.db.get_keywords = AsyncMock(return_value=long_keywords)
     view = SettingsMenuView(bot, guild, 42)
     view.active_tab = "keywords"
     view.keywords = long_keywords
@@ -52,7 +52,7 @@ async def test_keywords_budget_and_web() -> None:
                 if isinstance(comp, discord.ui.Button) and comp.label == "Edit list":
                     edit_btn = comp
     assert edit_btn is not None and edit_btn.disabled is True
-    assert "over 2,000 characters" in _text_dumps(view)
+    assert "over 4,000 characters" in _text_dumps(view)
 
     inter = MagicMock(spec=discord.Interaction)
     inter.response = AsyncMock()
@@ -61,45 +61,17 @@ async def test_keywords_budget_and_web() -> None:
     view.refresh_and_edit = AsyncMock()
     await view._open_bulk_keyword_modal(inter)
     inter.response.send_modal.assert_not_awaited()
-    inter.response.defer.assert_awaited_once()
+    view.refresh_and_edit.assert_awaited_once()
+    assert "over 4,000 characters" in view.refresh_and_edit.await_args.kwargs["status_banner"][0]
 
-    # Web allows > 2000 chars up to 16000 without truncating and rejects > 16000 cleanly.
-    db = MagicMock()
-    db.get_guild_tracking_config = AsyncMock(return_value=({1}, set()))
-    db.replace_keywords = AsyncMock()
-    app = {"bot": SimpleNamespace(db=db, blacklisted=set(), get_cog=lambda _: None)}
-
-    import web.dashboard as dash
-
-    orig_member_access = dash.member_access
-    orig_read_form = dash.read_form
-    try:
-        dash.member_access = AsyncMock(return_value=(guild, MagicMock(spec=discord.Member), True))
-        payload_3k = ", ".join(f"word{i}" for i in range(400))
-        assert len(payload_3k) > 2000
-        dash.read_form = AsyncMock(return_value=({"action": "keywords", "keywords": payload_3k}, True))
-        resp = await settings_action(make_mocked_request("POST", "/dashboard/10/settings", app=app))
-        assert resp.headers["Location"] == "/dashboard/10/settings?msg=keywords_saved"
-        saved = db.replace_keywords.await_args.args[1]
-        assert "word399" in saved
-
-        db.replace_keywords.reset_mock()
-        dash.read_form = AsyncMock(return_value=({"action": "keywords", "keywords": "a" * 16001}, True))
-        resp2 = await settings_action(make_mocked_request("POST", "/dashboard/10/settings", app=app))
-        assert resp2.headers["Location"] == "/dashboard/10/settings?msg=keywords_too_long"
-        db.replace_keywords.assert_not_awaited()
-    finally:
-        dash.member_access = orig_member_access
-        dash.read_form = orig_read_form
-
-    html = (ROOT / "web" / "templates" / "server_settings.html").read_text(encoding="utf-8")
-    assert 'maxlength="16000"' in html
-    print("PASS test_keywords_budget_and_web")
+    # The website's own limit is in wc_web_dashboard_pages_check.
+    print("PASS test_keywords_budget")
 
 
 async def test_swear_jar_goal_and_perms() -> None:
     bot = MagicMock()
     bot.db = MagicMock()
+    bot.db.jar_goal = AsyncMock(return_value=None)
     bot.db.jar_set_goal = AsyncMock()
     bot.db.jar_update_goal = AsyncMock()
     bot.db.jar_update = AsyncMock()
@@ -117,6 +89,7 @@ async def test_swear_jar_goal_and_perms() -> None:
     view.settings = {"currency": "money", "unit_cents": 25, "delete_mode": False}
     view.goal = None
     view.refresh_and_edit = AsyncMock()
+    bot.db.jar_bundle = AsyncMock(return_value={"settings": view.settings, "goal": None})
 
     inter = MagicMock(spec=discord.Interaction)
     inter.response = AsyncMock()
@@ -149,6 +122,7 @@ async def test_swear_jar_goal_and_perms() -> None:
 
     # Channel-level mention_everyone denies ping even if guild_permissions has mention_everyone.
     view.goal = {"channel_id": 777, "ping": False, "completed_at": None}
+    bot.db.jar_goal.return_value = view.goal
     guild.get_channel.return_value = parent
     await view._toggle_goal_ping(inter)
     bot.db.jar_update_goal.assert_not_awaited()
@@ -167,7 +141,10 @@ async def test_analyze_chat_fixes() -> None:
     assert await cog._crawl_targets(guild, MagicMock(), Progress()) == []
 
     # Mismatched interrupted run refuses cleanly and does not clear/start.
-    bot.db.get_analysis_run = AsyncMock(return_value={"kind": "server"})
+    bot.db.saved_analysis = AsyncMock(return_value="server")
+    bot.db.has_tracking_enabled = AsyncMock(return_value=True)
+    bot.db.get_rules = AsyncMock(return_value=ServerRules())
+    bot.db.get_analysis_run = AsyncMock(return_value={"kind": "server", "members": {1}})
     inter = MagicMock(spec=discord.Interaction)
     inter.guild = guild
     inter.user = MagicMock(id=1)
@@ -181,18 +158,21 @@ async def test_analyze_chat_fixes() -> None:
     assert "/analyze_chat whole_server" in _text_dumps(sent_view)
 
     # _search_window stops immediately when target is forgotten.
-    cog.forgotten.add(42)
+    cog._reserve(guild.id)
+    await cog.forget_target(42, "user")
     cog._search = AsyncMock()
     try:
         await cog._search_window(
-            guild, 42, 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), [], Progress()
+            guild, Author(42), 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), Progress()
         )
         raise AssertionError("Expected AnalysisCancelled")
     except AnalysisCancelled:
         pass
     cog._search.assert_not_awaited()
+    cog._finished(guild.id)
 
     # run_server and run_swears catch setup errors and update status instead of sticking on Starting.
+    bot.db.saved_analysis = AsyncMock(return_value=None)
     cog._pending_members = AsyncMock(side_effect=RuntimeError("boom"))
     inter.message = MagicMock()
     inter.message.edit = AsyncMock()
@@ -201,7 +181,7 @@ async def test_analyze_chat_fixes() -> None:
     assert "unexpected error" in _text_dumps(inter.message.edit.await_args.kwargs["view"])
 
     inter.message.edit.reset_mock()
-    bot.db.jar_coverage = AsyncMock(side_effect=RuntimeError("boom2"))
+    bot.db.jar_counted = AsyncMock(side_effect=RuntimeError("boom2"))
     await cog.run_swears(inter)
     assert guild.id not in cog.running_guilds
     assert "unexpected error" in _text_dumps(inter.message.edit.await_args.kwargs["view"])
@@ -219,7 +199,9 @@ async def test_members_after_a_reconnect() -> None:
     bot = SimpleNamespace(
         blacklisted={4},
         get_guild=servers.get,
-        db=SimpleNamespace(get_analyzed_users=AsyncMock(return_value={3})),
+        db=SimpleNamespace(
+            get_analyzed_users=AsyncMock(return_value={3}), get_rules=AsyncMock(return_value=ServerRules())
+        ),
     )
     cog = AnalyzeChat.__new__(AnalyzeChat)
     cog.bot = bot
@@ -272,7 +254,7 @@ async def test_members_after_a_reconnect() -> None:
 
 
 async def main() -> None:
-    await test_keywords_budget_and_web()
+    await test_keywords_budget()
     await test_swear_jar_goal_and_perms()
     await test_analyze_chat_fixes()
     await test_members_after_a_reconnect()

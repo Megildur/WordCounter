@@ -1,24 +1,25 @@
 {% extends "base.html" %}
 {% import "_macros.html" as ui with context %}
 {% block title %}{{ guild.name }}, WordCounter{% endblock %}
-{% block meta_description %}WordCounter stats for {{ guild.name }}.{% endblock %}
-{% block og_title %}{{ guild.name }} on WordCounter{% endblock %}
+{# The tags a link preview reads name no server: only the browser's own tab title does. #}
+{% block meta_description %}Your stats in a server you share with WordCounter, and its settings and analytics if you manage it.{% endblock %}
+{% block og_title %}WordCounter dashboard{% endblock %}
 {% block og_image %}{{ site_url }}/static/img/social/dashboard.png?v={{ social_version }}{% endblock %}
 {% block og_image_alt %}WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Your stats in every server{% endblock %}
-{% block robots %}<meta name="robots" content="noindex">{% endblock %}
+{% block robots %}<meta name="robots" content="noindex, nofollow">{% endblock %}
 
 {% set server_links = [("stats", "", "Your stats")] + ([("leaderboard", "/leaderboard", "Leaderboard"), ("members", "/members", "Members"), ("count", "/count", "Count lookup"), ("analytics", "/analytics", "Analytics")] if can_manage else []) %}
-{% set settings_links = [("settings", "/settings", "Tracking & channels"), ("counted", "/rules/counted", "What's counted"), ("keywords", "/keywords", "Keywords"), ("who", "/rules/who", "Who & where"), ("voice", "/rules/voice", "Voice time"), ("display", "/rules/display", "Replies & display"), ("presets", "/presets", "Quick setups"), ("swearjar", "/swearjar", "Swear jar"), ("banner", "/banner", "Server banner"), ("resets", "/settings#resets", "Data & resets")] %}
+{% set settings_links = [("settings", "/settings", "Tracking & channels"), ("counted", "/rules/counted", "What's counted"), ("keywords", "/keywords", "Keywords"), ("who", "/rules/who", "Who & where"), ("voice", "/rules/voice", "Voice time"), ("display", "/rules/display", "Replies & display"), ("presets", "/presets", "Quick setups"), ("swearjar", "/swearjar", "Swear jar"), ("banner", "/banner", "Server banner"), ("resets", "/resets", "Data & resets")] %}
 {% set current_label = (server_links + settings_links)|selectattr(0, "equalto", tab)|map(attribute=2)|first|default("Menu") %}
 
 {% block content %}
 <div class="page">
   <div class="wrap">
-    <p class="eyebrow"><a class="link" href="/dashboard">Dashboard</a> / {{ guild.name }}</p>
+    <nav class="eyebrow" aria-label="Breadcrumb"><a class="link" href="/dashboard">Dashboard</a> / {% if tab == "stats" %}<bdi>{{ guild.name }}</bdi>{% else %}<a class="link" href="/dashboard/{{ guild.id }}"><bdi>{{ guild.name }}</bdi></a>{% endif %}{% block crumbs %}{% endblock %}</nav>
     <header class="guild-head">
-      {{ ui.server_icon(guild, 64) }}
+      {{ ui.server_icon(guild, 64, animated=True) }}
       <div class="guild-head__who">
-        <h1 class="page-title display">{{ guild.name }}</h1>
+        <h1 class="page-title display"><bdi>{{ guild.name }}</bdi></h1>
       </div>
       {% if can_manage %}<span class="tag tag--accent">You manage this server</span>{% endif %}
     </header>
@@ -32,6 +33,8 @@
       </label>
       <label for="side-toggle" class="side-backdrop" aria-hidden="true"></label>
       <nav id="side-nav" class="side-nav" aria-label="{{ guild.name }}">
+        {# Hidden from screen readers, which have the checkbox itself. #}
+        <label for="side-toggle" class="side-close" aria-hidden="true"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>Close menu</label>
         <p class="side-nav__group" id="side-server">Server</p>
         <ul aria-labelledby="side-server">
           {% for key, path, label in server_links %}

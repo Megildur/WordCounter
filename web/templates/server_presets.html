@@ -5,7 +5,7 @@
 {% block server_content %}
 <div class="page-intro">
   <h2 class="subhead display">Quick setups</h2>
-  <p>One press sets several settings at once. Each card lists exactly what it changes from how this server is set up now. You can change any of it afterwards, and counts already kept stay as they are.</p>
+  <p>Each of these sets several settings at once. Each card lists exactly what it changes from how this server is set up now. You can change any of it afterwards, and counts already kept stay as they are.</p>
 </div>
 
 <div class="preset-cards">
@@ -24,9 +24,11 @@
           {% if preset.keywords %}<li>{{ preset.keywords }}</li>{% endif %}
         </ul>
       {% endif %}
-      <form method="post" class="form">
+      <p class="form-hint">You can change what it sets in {% for path, name in preset.pages %}{% if not loop.first %}{{ " and " if loop.last else ", " }}{% endif %}<a class="link" href="/dashboard/{{ guild.id }}/{{ path }}">{{ name }}</a>{% endfor %}.</p>
+      <form method="post" class="form" aria-labelledby="preset-{{ preset.key }}">
         {{ ui.csrf_field() }}
         <input type="hidden" name="preset" value="{{ preset.key }}">
+        {% if not preset.same %}{{ ui.confirm("confirm-" ~ preset.key, "Make the changes listed here.") }}{% endif %}
         <div class="form-actions"><button type="submit" class="btn btn--primary"{% if preset.same %} disabled{% endif %}>Use {{ preset.title }}</button></div>
       </form>
     </article>

@@ -1,18 +1,18 @@
 """Voice time: who counts in a voice channel right now, the open stretches of time being counted, and how a stretch is split into the days and months it is saved under.
 
-Pure, with no Discord objects and no database, so the voice cog (cogs/voice.py), the banner and the checks all apply the same rules. The cog describes each voice or stage channel as a `Room`, asks `counted` who counts there by the server's settings, and hands that to `Ledger.settle`, which closes the stretches of members who stopped counting (or moved) and opens stretches for those who started. A closed stretch becomes a `Credit`, and `pieces` cuts it at the server's midnights and at the start of each UTC month, so the seconds land in the same day and month tables as the message counts. Only durations and the channel are kept, never anything said or heard.
+Pure, with no Discord objects and no database, so the voice cog (cogs/voice.py), the banner and the checks all apply the same rules. The cog describes each voice or stage channel as a `Room`, asks `counted` who counts there by the server's settings, and hands that to `Ledger.settle_guild`, which closes the stretches of members who stopped counting (or moved) and opens stretches for those who started. A closed stretch becomes a `Credit`, and `pieces` cuts it at the server's midnights and at the start of each UTC month, so the seconds land in the same day and month tables as the message counts. Only durations and the channel are kept, never anything said or heard.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 
 # How often the open stretches are saved, so the leaderboards stay close to live and a crash loses at most this much.
 CHECKPOINT_SECONDS = 300
-# The longest stretch one credit may hold. Every open stretch is saved each CHECKPOINT_SECONDS, so a longer one means the clock jumped (a suspended machine, a clock set forward) and the excess is not time anyone spent in a call.
-MAX_CREDIT_SECONDS = 3600
+# The longest stretch one credit may hold. Every open stretch is saved each CHECKPOINT_SECONDS, so a longer one means the program stood still (a suspended machine), and nobody knows who was in a call meanwhile.
+MAX_CREDIT_SECONDS = 3 * CHECKPOINT_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +38,7 @@ class Room:
 
 @dataclass(frozen=True, slots=True)
 class Credit:
-    """A finished stretch of counted time: `started` and `ended` are Unix seconds."""
+    """A finished stretch of counted time. `started` and `ended` are on the clock the ledger is given, a steady one (`time.monotonic`), so setting the host's clock never adds or loses voice time."""
 
     guild_id: int
     user_id: int
@@ -47,19 +47,16 @@ class Credit:
     ended: float
 
 
-def counted(settings: Any, room: Room, blocked: Iterable[int] = ()) -> set[int]:
-    """The members whose time counts in this room now, by the server's settings (`rules.GuildRules`). Bots never count and are never company; the AFK channel and channels the server doesn't count never count; the roles and members the server doesn't count are left out, and so are banned users (`blocked`). Someone deafened counts only when `voice_count_deafened` is on, someone muted but still hearing only when `voice_count_muted` is on, and someone with no other person in the channel only when `voice_count_alone` is on."""
+def counted(settings: Any, room: Room, blocked: Container[int] = ()) -> set[int]:
+    """The members whose time counts in this room now, by the server's settings (`rules.GuildRules`). Bots and users banned from WordCounter (`blocked`) never count and are never company; the AFK channel and channels the server doesn't count never count; the roles and members the server doesn't count are left out. Someone deafened counts only when `voice_count_deafened` is on, someone muted but still hearing only when `voice_count_muted` is on, and someone with no other person in the channel only when `voice_count_alone` is on."""
     if not settings.track_voice or not room.tracked or room.afk:
         return set()
-    people = [member for member in room.members if not member.bot]
+    people = [member for member in room.members if not member.bot and member.user_id not in blocked]
     if len(people) < 2 and not settings.voice_count_alone:
         return set()
-    blocked = set(blocked)
     out: set[int] = set()
     for member in people:
-        if member.user_id in blocked or member.user_id in settings.ignored_users:
-            continue
-        if member.role_ids & settings.ignored_roles:
+        if member.user_id in settings.ignored_users or member.role_ids & settings.ignored_roles:
             continue
         if member.deafened and not settings.voice_count_deafened:
             continue
@@ -79,119 +76,79 @@ class Ledger:
     """The stretches being counted now, one per (server, member), in memory only. Every method is synchronous, so the cog changes the ledger between two awaits and two events can never interleave inside it; the credits it returns are saved afterwards, and since credits only add, their order doesn't matter."""
 
     def __init__(self) -> None:
-        self._open: dict[tuple[int, int], _Stretch] = {}
-        self._rooms: dict[tuple[int, int], set[int]] = {}
+        # {server: {member: their stretch}}, only for servers with one, so a voice change looks at its own server alone.
+        self._open: dict[int, dict[int, _Stretch]] = {}
 
     def __len__(self) -> int:
-        return len(self._open)
-
-    def channel_of(self, guild_id: int, user_id: int) -> int | None:
-        stretch = self._open.get((guild_id, user_id))
-        return stretch.channel_id if stretch else None
+        return sum(map(len, self._open.values()))
 
     def open_in(self, guild_id: int) -> dict[int, int]:
         """{member: channel} for the stretches open in one server."""
-        return {user: stretch.channel_id for (guild, user), stretch in self._open.items() if guild == guild_id}
+        return {user: stretch.channel_id for user, stretch in self._open.get(guild_id, {}).items()}
 
     def guilds(self) -> set[int]:
-        return {guild for guild, _ in self._open}
+        return set(self._open)
 
-    def _close(self, guild_id: int, user_id: int, now: float) -> Credit | None:
-        stretch = self._open.pop((guild_id, user_id), None)
-        if stretch is None:
-            return None
-        room = self._rooms.get((guild_id, stretch.channel_id))
-        if room is not None:
-            room.discard(user_id)
-            if not room:
-                del self._rooms[(guild_id, stretch.channel_id)]
-        return Credit(guild_id, user_id, stretch.channel_id, stretch.started, now)
-
-    def _start(self, guild_id: int, user_id: int, channel_id: int, now: float) -> None:
-        self._open[(guild_id, user_id)] = _Stretch(channel_id, now)
-        self._rooms.setdefault((guild_id, channel_id), set()).add(user_id)
-
-    def settle(self, guild_id: int, channel_id: int, counting: set[int], now: float) -> list[Credit]:
-        """Makes one channel's open stretches match who counts there now: closes those of members who no longer count there (they left, moved, were deafened...) and opens one for each member who started counting there, closing the stretch they had in another channel first, so a move is never counted twice or dropped."""
-        credits: list[Credit] = []
-        for user_id in list(self._rooms.get((guild_id, channel_id), ())):
-            if user_id not in counting:
-                credit = self._close(guild_id, user_id, now)
-                if credit is not None:
-                    credits.append(credit)
-        for user_id in counting:
-            stretch = self._open.get((guild_id, user_id))
-            if stretch is not None and stretch.channel_id == channel_id:
-                continue
-            if stretch is not None:
-                credit = self._close(guild_id, user_id, now)
-                if credit is not None:
-                    credits.append(credit)
-            self._start(guild_id, user_id, channel_id, now)
+    def _close(self, guild_id: int, user_ids: Iterable[int], now: float) -> list[Credit]:
+        """Closes these members' stretches, which are open in this server."""
+        there = self._open[guild_id]
+        credits = []
+        for user_id in user_ids:
+            stretch = there.pop(user_id)
+            credits.append(Credit(guild_id, user_id, stretch.channel_id, stretch.started, now))
+        if not there:
+            del self._open[guild_id]
         return credits
 
     def settle_guild(self, guild_id: int, rooms: dict[int, set[int]], now: float) -> list[Credit]:
-        """Makes a whole server's stretches match `rooms` ({channel: who counts there}): the stretches in a channel it doesn't list (an empty or deleted one) are closed too. Used after a reconnect, when events may have been missed, and at each checkpoint, so a change of settings or roles takes effect."""
-        credits: list[Credit] = []
-        for (guild, channel_id), users in list(self._rooms.items()):
-            if guild == guild_id and channel_id not in rooms:
-                for user_id in list(users):
-                    credit = self._close(guild_id, user_id, now)
-                    if credit is not None:
-                        credits.append(credit)
-        # Every channel is settled at the same `now`, so the order doesn't matter: a member who moved is closed in the old channel by whichever settle reaches them first.
-        for channel_id, counting in rooms.items():
-            credits += self.settle(guild_id, channel_id, counting, now)
+        """Makes a server's stretches match `rooms` ({channel: who counts there now}): closes those of members who no longer count where they did (they left, moved, were deafened, their channel is gone...) and opens one for each member who started counting somewhere, so a move is never counted twice or dropped."""
+        counting = {user_id: channel_id for channel_id, users in rooms.items() for user_id in users}
+        there = self.open_in(guild_id)
+        gone = [user_id for user_id, channel_id in there.items() if counting.get(user_id) != channel_id]
+        credits = self._close(guild_id, gone, now) if gone else []
+        for user_id, channel_id in counting.items():
+            if there.get(user_id) != channel_id:
+                self._open.setdefault(guild_id, {})[user_id] = _Stretch(channel_id, now)
         return credits
 
-    def checkpoint(self, now: float, guild_id: int | None = None) -> list[Credit]:
-        """Credits every open stretch (or one server's) up to `now` and keeps it open from `now`, so time is saved as it goes."""
+    def checkpoint(self, now: float) -> list[Credit]:
+        """Credits every open stretch up to `now` and keeps it open from `now`, so time is saved as it goes."""
         credits: list[Credit] = []
-        for (guild, user_id), stretch in self._open.items():
-            if guild_id is not None and guild != guild_id:
-                continue
-            if now > stretch.started:
-                credits.append(Credit(guild, user_id, stretch.channel_id, stretch.started, now))
-                stretch.started = now
+        for guild_id, there in self._open.items():
+            for user_id, stretch in there.items():
+                if now > stretch.started:
+                    credits.append(Credit(guild_id, user_id, stretch.channel_id, stretch.started, now))
+                    stretch.started = now
         return credits
 
     def close_guild(self, guild_id: int, now: float) -> list[Credit]:
         """Closes and credits every stretch in one server (WordCounter left it, or an outage hides it)."""
-        return [
-            credit
-            for guild, user_id in list(self._open)
-            if guild == guild_id and (credit := self._close(guild, user_id, now)) is not None
-        ]
+        return self.settle_guild(guild_id, {}, now)
 
     def close_all(self, now: float) -> list[Credit]:
         """Closes and credits every stretch, at shutdown."""
-        return [
-            credit for guild, user_id in list(self._open) if (credit := self._close(guild, user_id, now)) is not None
-        ]
+        return [credit for guild_id in list(self._open) for credit in self.close_guild(guild_id, now)]
 
     def forget(self, target_id: int) -> int:
         """Drops, without crediting, every stretch of a user or of a server, for a data deletion or a reset. Returns how many it dropped."""
-        gone = [key for key in self._open if target_id in key]
-        for guild, user_id in gone:
-            self._close(guild, user_id, 0.0)
-        return len(gone)
+        return self.forget_where(target_id) + sum(
+            self.forget_where(guild_id, user_id=target_id) for guild_id in list(self._open)
+        )
 
     def forget_where(self, guild_id: int, user_id: int | None = None, channel_id: int | None = None) -> int:
         """Drops, without crediting, the stretches a reset of counts clears: one server's, or only one member's or one channel's or both. Returns how many it dropped."""
         gone = [
-            (guild, user)
-            for (guild, user), stretch in self._open.items()
-            if guild == guild_id
-            and (user_id is None or user == user_id)
-            and (channel_id is None or stretch.channel_id == channel_id)
+            user
+            for user, channel in self.open_in(guild_id).items()
+            if (user_id is None or user == user_id) and (channel_id is None or channel == channel_id)
         ]
-        for guild, user in gone:
-            self._close(guild, user, 0.0)
+        if gone:
+            self._close(guild_id, gone, 0.0)
         return len(gone)
 
 
 def with_voice_months(months: list[dict[str, Any]], voice_months: dict[tuple[int, int], int]) -> list[dict[str, Any]]:
-    """A member's months (`get_user_monthly_breakdown`'s records) with each month's voice seconds as `voice`, and a record added for each month they spent time in voice but sent nothing counted, newest first, so voice time alone still has its month."""
+    """Merges monthly voice seconds (`voice`) into `get_user_monthly_breakdown` records, adding voice-only months so they still appear, ordered newest first."""
     have = {(month["year"], month["month"]) for month in months}
     added = [
         {
@@ -215,14 +172,20 @@ def with_voice_months(months: list[dict[str, Any]], voice_months: dict[tuple[int
 
 
 def forget_voice(bot: Any, guild_id: int, user_id: int | None = None, channel_id: int | None = None) -> None:
-    """Drops the open voice stretches a reset of counts clears (`Ledger.forget_where`), if the voice time cog is loaded. The resets call it before their delete and again after it, as they do the swear jar's `forget`, so time from before the reset is never saved after it; a member still in a call starts a new stretch at the next settle."""
+    """Drops the open voice stretches a reset of counts clears (`VoiceTime.forget_where`), if the voice time cog is loaded. The resets (resets.py) call it before their delete and again after it, as they do the swear jar's `forget`, so time from before the reset is never saved after it; a member still in a call starts a new stretch at the next settle."""
     cog = bot.get_cog("VoiceTime")
     if cog is not None:
-        cog.ledger.forget_where(guild_id, user_id, channel_id)
+        cog.forget_where(guild_id, user_id, channel_id)
+
+
+def on_calendar(credit: Credit, now: float, wall: float) -> tuple[int, int]:
+    """Converts a credit's monotonic `(started, ended)` timestamps to Unix seconds for `pieces`, anchored to `(now, wall)`. Floors both ends to whole seconds so adjacent stretches neither drop nor double-count a second."""
+    ended = int(wall - (now - credit.ended))
+    return ended - (int(credit.ended) - int(credit.started)), ended
 
 
 def pieces(started: float, ended: float, utc_offset: int = 0) -> list[tuple[int, int, int, int]]:
-    """A stretch as [(year, month, day, seconds)]: cut at each midnight of the server's time zone (`utc_offset` minutes from UTC, the `day` as YYYYMMDD, like the daily message counts) and at the start of each UTC month (the month, like the monthly message counts). Whole seconds are counted from the floor of both ends, so stretches that follow each other never lose or double a second. A stretch longer than MAX_CREDIT_SECONDS is cut to its last MAX_CREDIT_SECONDS."""
+    """Splits a Unix-time stretch into `(year, month, day, seconds)` buckets along server-timezone midnights (`utc_offset`, `day` as YYYYMMDD) and UTC month boundaries, capping stretches at `MAX_CREDIT_SECONDS` (keeping the most recent tail)."""
     end = int(ended)
     start = max(int(started), end - MAX_CREDIT_SECONDS)
     out: list[tuple[int, int, int, int]] = []

@@ -19,43 +19,53 @@ from cogs.utils.components import (
     TRACKING_OFF_MESSAGE,
     WARNING_COLOR,
     Callback,
-    acknowledge,
+    ManagerModal,
     activity_line,
+    channel_option_label,
     create_v2_container,
+    create_v2_view,
     error_view,
     format_channel_or_category,
     make_button,
     manager_check_error,
+    acknowledge,
     can_attach,
+    clip_text,
+    code_list,
     code_span,
     private_followup,
     display_names,
     member_names,
     safe_name,
     rank_prefix,
-    reply_privately,
+    send_ephemeral,
     summarize_channels,
-    tab_rows,
+    you,
 )
-from cogs.utils import cards, lookup
-from cogs.utils.menus import SectionMenu
+from cogs.utils import cards, lookup, resets
+from cogs.utils.config import SITE_URL
+from cogs.utils.menus import PAGE_SIZE, Banner, SectionMenu
+from cogs.utils.redraw import RedrawnView
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE
-from cogs.utils.settings_pages import RulesPages
-from cogs.utils.voice_time import forget_voice
+from cogs.utils.settings_pages import BANNER_LIST, RulesPages
 from cogs.utils.server_settings import (
     ANALYSIS_BUSY_MESSAGE,
     LEADERBOARDS,
+    MODE_CHANGED,
     TRACKABLE_CHANNEL_TYPES,
     WIPES,
-    analysis_state,
+    analysis_running,
     parse_keywords,
 )
-from paginator import ButtonPaginator
+from paginator import TabbedPaginator
 
 log = logging.getLogger(__name__)
 OVERVIEW_CHANNEL_LIMIT = 25
-CHANNELS_TAB_LIMIT = 40
-_summarize_channels = summarize_channels
+# The most characters of keywords on the overview, and of one keyword in the list on the Keywords page.
+OVERVIEW_KEYWORDS = 600
+KEYWORD_SHOWN = 100
+# The most characters Discord takes in a form's field, so the longest keyword list that Edit list can hold.
+EDIT_LIST_LIMIT = 4000
 
 # (key, label, description) per section. Each key has a _populate_<key>_tab method on SettingsMenuView.
 SECTIONS = (
@@ -72,106 +82,108 @@ SECTIONS = (
 )
 
 
-class AddKeywordModal(discord.ui.Modal, title="Add keywords"):
+class AddKeywordModal(ManagerModal, title="Add keywords"):
     keywords_input = discord.ui.TextInput(
         label="Keywords",
         placeholder="One keyword, or several separated by commas (hello, gg, nice)",
         style=discord.TextStyle.paragraph,
         required=True,
-        max_length=1000,
+        max_length=2000,
     )
 
     def __init__(self, menu_view: SettingsMenuView) -> None:
         super().__init__()
         self.menu_view = menu_view
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return False
-        return True
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        # A modal stays open for a while after the button that opened it was pressed, so Manage Server is checked again when it is sent.
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
-        # Defer first: a modal must be answered within 3 seconds too, and the database work below can take longer.
-        await interaction.response.defer()
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         keywords = parse_keywords(self.keywords_input.value)
         if not keywords:
-            self.menu_view.status_banner = ("No keywords were entered.", WARNING_COLOR)
-            await self.menu_view.refresh_and_edit(interaction)
+            await self.menu_view.refresh_and_edit(
+                interaction, status_banner=("No keywords were entered.", WARNING_COLOR)
+            )
             return
 
-        added, skipped = await self.menu_view.bot.db.add_keywords(interaction.guild_id, keywords)
+        change = await self.menu_view.bot.db.add_keywords(interaction.guild_id, keywords)
         lines = []
-        if added:
-            lines.append(f"Added {len(added)} keyword(s): {code_span(', '.join(added[:10]))}")
-        if skipped:
-            lines.append(f"Already tracked: {code_span(', '.join(skipped[:10]))}")
-        self.menu_view.status_banner = ("\n".join(lines), SUCCESS_COLOR if added else WARNING_COLOR)
-        await self.menu_view.refresh_and_edit(interaction)
+        if change.added:
+            lines.append(f"Added {len(change.added)} keyword(s): {code_list(change.added, BANNER_LIST)}")
+        if change.known:
+            lines.append(f"Already tracked: {code_list(change.known, BANNER_LIST)}")
+        if left_out := change.left_out():
+            lines.append(left_out)
+        await self.menu_view.refresh_and_edit(
+            interaction,
+            just_added=change.added[0] if len(change.added) == 1 else None,
+            status_banner=("\n".join(lines), SUCCESS_COLOR if change.added else WARNING_COLOR),
+        )
 
 
-class BulkEditKeywordsModal(discord.ui.Modal, title="Edit keyword list"):
+class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
     keywords_input = discord.ui.TextInput(
         label="All tracked keywords, separated by commas",
         placeholder="Leave empty to remove every keyword",
         style=discord.TextStyle.paragraph,
         required=False,
-        max_length=2000,
+        max_length=EDIT_LIST_LIMIT,
     )
 
     def __init__(self, menu_view: SettingsMenuView, current_keywords: list[str]) -> None:
         super().__init__()
         self.menu_view = menu_view
-        # Cut to the input's 2000 character limit. Saving a list longer than that loses the keywords that were cut off, and a keyword cut in half is saved as a new one.
-        self.keywords_input.default = ", ".join(current_keywords)[:2000]
+        # A list longer than the input takes never gets here (`_open_bulk_keyword_modal`).
+        self.shown = ", ".join(current_keywords)
+        self.keywords_input.default = self.shown
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return False
-        return True
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
-        await interaction.response.defer()
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         keywords = parse_keywords(self.keywords_input.value or "")
-        await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
-        self.menu_view.status_banner = (f"Keyword list saved. Tracking {len(keywords)} keyword(s).", SUCCESS_COLOR)
-        await self.menu_view.refresh_and_edit(interaction)
+        change = await self.menu_view.bot.db.replace_keywords(
+            interaction.guild_id, keywords, parse_keywords(self.shown)
+        )
+        left_out = change.left_out()
+        done = " ".join(
+            filter(
+                None,
+                (f"Keyword list saved. Tracking {change.total()} keyword(s).", change.meanwhile(), left_out),
+            )
+        )
+        await self.menu_view.refresh_and_edit(
+            interaction, status_banner=(done, WARNING_COLOR if left_out else SUCCESS_COLOR)
+        )
 
 
 class SettingsMenuView(RulesPages, SectionMenu):
-    """The /settings menu, only usable by the admin who opened it.
+    """The /settings menu, only usable by the person who opened it.
 
-    `load_state` reads the server's `channels` rows into `watched_ids`, its `ignore` rows into `ignored_ids`, its keywords and its counting rules (`rules`) on every redraw. The counting-rule pages and each keyword's own page come from `RulesPages` (cogs/utils/settings_pages.py). Channel id 1 in the watched set means the whole server is tracked, and then the channel list manages the ignore list instead of the watch list. An empty watched set means tracking is off.
+    `load_state` reloads `channels` into `watched_ids`, `ignore` into `ignored_ids`, and `rules` (including `keywords`) on every redraw. Counting-rule pages and per-keyword pages come from `RulesPages` (cogs/utils/settings_pages.py). Channel ID 1 in `watched_ids` means whole-server mode, where the channel list manages the ignore list instead; an empty set means tracking is off.
     """
 
     sections = SECTIONS
     title = "Settings"
     closed_hint = "Run /settings to open them again."
 
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int) -> None:
-        super().__init__(bot, guild, author_id, denied_message="Only the admin who opened these settings can use them.")
+    def __init__(
+        self, bot: commands.Bot, guild: discord.Guild, author_id: int, *, viewer: discord.Member | None = None
+    ) -> None:
+        super().__init__(
+            bot,
+            guild,
+            author_id,
+            denied_message="Only the person who opened these settings can use them.",
+            viewer=viewer,
+        )
         self.selected_reset_user_id: int | None = None
         self.selected_reset_channel_id: int | None = None
         self.watched_ids: set[int] = set()
         self.ignored_ids: set[int] = set()
+        # The first channel of the page the channel list shows.
+        self.channel_offset = 0
         self.keywords: list[str] = []
 
     async def load_state(self) -> None:
+        # One round trip: the first read keeps the rules too, and they hold the keywords.
         self.watched_ids, self.ignored_ids = await self.bot.db.get_guild_tracking_config(self.guild.id)
-        self.keywords = await self.bot.db.get_keywords(self.guild.id)
         self.rules = await self.bot.db.get_rules(self.guild.id)
+        self.keywords = [rule.keyword for rule in self.rules.keywords]
 
     @property
     def is_whole_server(self) -> bool:
@@ -180,6 +192,11 @@ class SettingsMenuView(RulesPages, SectionMenu):
     @property
     def is_enabled(self) -> bool:
         return bool(self.watched_ids)
+
+    @property
+    def website(self) -> str:
+        """The address of this server's settings on the website."""
+        return f"{SITE_URL}/dashboard/{self.guild.id}/settings"
 
     def description(self) -> str:
         if self.active_tab == "overview":
@@ -193,21 +210,28 @@ class SettingsMenuView(RulesPages, SectionMenu):
         elif self.is_whole_server:
             mode = "Whole server. Every channel is counted except ignored ones."
             scope_title = "Ignored"
-            scope_value = _summarize_channels(
-                self.guild, self.ignored_ids, limit=OVERVIEW_CHANNEL_LIMIT, sep=", ", empty="Nothing ignored"
+            scope_value = summarize_channels(
+                self.guild,
+                self.ignored_ids,
+                self.viewer,
+                limit=OVERVIEW_CHANNEL_LIMIT,
+                sep=", ",
+                empty="Nothing ignored",
             )
         else:
             mode = "Specific channels. Only the channels and categories you pick are counted."
             scope_title = "Tracked channels and categories"
             specific_ids = [cid for cid in self.watched_ids if cid != 1]
-            scope_value = _summarize_channels(
-                self.guild, specific_ids, limit=OVERVIEW_CHANNEL_LIMIT, sep=", ", empty="None picked yet"
+            scope_value = summarize_channels(
+                self.guild,
+                specific_ids,
+                self.viewer,
+                limit=OVERVIEW_CHANNEL_LIMIT,
+                sep=", ",
+                empty="None picked yet",
             )
 
-        keyword_preview = ", ".join(code_span(k) for k in self.keywords[:20]) or "None"
-        if len(self.keywords) > 20:
-            keyword_preview += f" and {len(self.keywords) - 20} more"
-
+        keyword_preview = code_list(self.keywords, OVERVIEW_KEYWORDS) or "None"
         container.add_item(
             discord.ui.TextDisplay(
                 f"**Mode:** {mode}\n\n**{scope_title}:** {scope_value}\n\n"
@@ -219,31 +243,25 @@ class SettingsMenuView(RulesPages, SectionMenu):
             container.add_item(discord.ui.TextDisplay(UPDATE_NOTE))
             container.add_item(
                 discord.ui.ActionRow(
-                    make_button("Data & resets", discord.ButtonStyle.secondary, self._goto("reset")),
-                    make_button("Got it, hide this", discord.ButtonStyle.secondary, self._dismiss_update_notice),
+                    make_button("Got it, hide this", discord.ButtonStyle.secondary, self._dismiss_update_notice)
                 )
             )
             container.add_item(discord.ui.Separator())
 
         if self.pending_confirmation == "whole_server":
-            self._confirmation(
-                container,
-                "**Switch to whole server?**\nThis replaces your list of specific channels with server-wide tracking.",
-                "Switch",
-                discord.ButtonStyle.success,
-                self._confirm_whole_server,
-            )
+            self._whole_server_question(container)
             return
         if self.pending_confirmation == "disable_server":
             self._confirmation(
                 container,
-                "**Turn off tracking?**\nNew messages won't be counted. Existing stats stay.",
+                "**Turn off tracking?**\nNew messages won't be counted, and the lists of tracked and ignored channels are cleared. Existing stats, keywords and settings stay.",
                 "Turn off",
                 discord.ButtonStyle.danger,
                 self._confirm_disable_server,
             )
             return
 
+        # Only what no section does: the sections are all in the menu right above.
         container.add_item(
             discord.ui.ActionRow(
                 make_button(
@@ -252,30 +270,29 @@ class SettingsMenuView(RulesPages, SectionMenu):
                     self._btn_enable_whole_server,
                     disabled=self.is_whole_server,
                 ),
-                make_button("Channels", discord.ButtonStyle.primary, self._goto("channels")),
-                make_button("Keywords", discord.ButtonStyle.primary, self._goto("keywords")),
-            )
-        )
-        container.add_item(
-            discord.ui.ActionRow(
-                make_button("What's counted", discord.ButtonStyle.primary, self._goto("counted")),
-                make_button("Who & where", discord.ButtonStyle.primary, self._goto("who")),
-                make_button("Voice time", discord.ButtonStyle.primary, self._goto("voice")),
-                make_button("Replies & display", discord.ButtonStyle.primary, self._goto("display")),
-                make_button("Quick setups", discord.ButtonStyle.primary, self._goto("presets")),
-            )
-        )
-        container.add_item(
-            discord.ui.ActionRow(
-                make_button("Data & resets", discord.ButtonStyle.primary, self._goto("reset")),
-                make_button("Swear jar", discord.ButtonStyle.secondary, self._open_swear_jar),
                 make_button(
                     "Turn off tracking",
                     discord.ButtonStyle.danger,
                     self._prompt("disable_server"),
                     disabled=not self.is_enabled,
                 ),
+                make_button("Swear jar", discord.ButtonStyle.secondary, self._open_swear_jar),
+                make_button("Open dashboard", url=self.website),
             )
+        )
+
+    def _whole_server_question(self, container: discord.ui.Container) -> None:
+        still_ignored = (
+            f" Your ignore list from before is used again, with {len(self.ignored_ids)} on it."
+            if self.ignored_ids
+            else ""
+        )
+        self._confirmation(
+            container,
+            f"**Switch to whole server?**\nThis replaces your list of specific channels with server-wide tracking.{still_ignored}",
+            "Switch",
+            discord.ButtonStyle.success,
+            self._confirm_whole_server,
         )
 
     def _populate_channels_tab(self, container: discord.ui.Container) -> None:
@@ -298,10 +315,30 @@ class SettingsMenuView(RulesPages, SectionMenu):
             add_placeholder = "Add channels or categories to track"
             remove_placeholder = "Remove from the tracked list"
 
-        listed = _summarize_channels(
-            self.guild, active_list, limit=CHANNELS_TAB_LIMIT, sep="\n", prefix="- ", empty="None yet."
+        # The same page of channels as in the menu that takes them off.
+        total = len(active_list)
+        start = self._page_start("channel_offset", total)
+        page = active_list[start : start + PAGE_SIZE]
+        listed = summarize_channels(
+            self.guild, page, self.viewer, limit=PAGE_SIZE, sep="\n", prefix="- ", empty="None yet."
         )
-        container.add_item(discord.ui.TextDisplay(f"{header}\n\n**{list_label} ({len(active_list)}):**\n{listed}"))
+        shown = f"{total}, showing {start + 1}–{start + len(page)}" if total > len(page) else total
+        container.add_item(discord.ui.TextDisplay(f"{header}\n\n**{list_label} ({shown}):**\n{listed}"))
+
+        if self.pending_confirmation == "whole_server":
+            self._whole_server_question(container)
+            return
+        if self.pending_confirmation == "clear_channels" and active_list:
+            self._confirmation(
+                container,
+                "**Clear the ignore list?**\nEvery channel is counted again from then on."
+                if self.is_whole_server
+                else "**Clear the tracked list?**\nThat turns tracking off, so nothing is counted until you pick channels again. Existing stats stay.",
+                "Clear the list",
+                discord.ButtonStyle.danger,
+                self._clear_all_channels,
+            )
+            return
 
         channel_select = discord.ui.ChannelSelect(
             placeholder=add_placeholder,
@@ -313,69 +350,71 @@ class SettingsMenuView(RulesPages, SectionMenu):
         container.add_item(discord.ui.ActionRow(channel_select))
 
         if active_list:
-            options = []
-            # A select holds at most 25 options, so only the first 25 can be removed one by one. Clear list covers the rest.
-            for cid in active_list[:25]:
-                channel = self.guild.get_channel(cid)
-                if isinstance(channel, discord.CategoryChannel):
-                    label = f"{channel.name} (category)"
-                elif channel is not None:
-                    label = f"#{channel.name}"
-                else:
-                    label = f"Deleted channel {cid}"
-                options.append(discord.SelectOption(label=label[:100], value=str(cid)))
+            options = [
+                discord.SelectOption(label=channel_option_label(self.guild, cid, self.viewer), value=str(cid))
+                for cid in page
+            ]
             remove_select = discord.ui.Select(
                 placeholder=remove_placeholder, options=options, min_values=1, max_values=len(options)
             )
             remove_select.callback = self._on_channels_removed
             container.add_item(discord.ui.ActionRow(remove_select))
+        if pages := self._pager("channel_offset", total, "channels"):
+            container.add_item(pages)
 
         if self.is_whole_server:
             switch = make_button(
                 "Switch to specific channels", discord.ButtonStyle.primary, self._switch_to_specific_mode
             )
         else:
-            switch = make_button("Switch to whole server", discord.ButtonStyle.success, self._confirm_whole_server)
+            switch = make_button("Switch to whole server", discord.ButtonStyle.success, self._btn_enable_whole_server)
         container.add_item(
             discord.ui.ActionRow(
                 switch,
+                # An ID for each list, so a press on one never clears the other when the mode is changing.
                 make_button(
-                    "Clear list", discord.ButtonStyle.danger, self._clear_all_channels, disabled=not active_list
+                    "Clear list",
+                    discord.ButtonStyle.danger,
+                    self._prompt("clear_channels"),
+                    disabled=not active_list,
+                    key="clear_ignored" if self.is_whole_server else "clear_tracked",
                 ),
             )
         )
 
     def _populate_keywords_tab(self, container: discord.ui.Container) -> None:
-        listed = "\n".join(f"- {code_span(kw)}" for kw in self.keywords[:30]) or "None yet."
-        if len(self.keywords) > 30:
-            listed += f"\n…and {len(self.keywords) - 30} more"
-        too_long_for_modal = len(", ".join(self.keywords)) > 2000
-        note = ""
-        if too_long_for_modal:
-            note = "\n-# Your keyword list is over 2,000 characters, so **Edit list** is disabled here to avoid cutting it short. Use Add, Remove, or the web dashboard."
+        # The same page of keywords as in the two menus below.
+        start, end = self.keyword_window()
+        page = self.keywords[start:end]
+        listed = "\n".join(f"- {code_span(clip_text(kw, KEYWORD_SHOWN))}" for kw in page) or "None yet."
+        total = len(self.keywords)
+        shown = f"{total}, showing {start + 1}–{start + len(page)}" if total > len(page) else total
+        too_long_for_modal = len(", ".join(self.keywords)) > EDIT_LIST_LIMIT
+        note = (
+            f"\n-# Your keyword list is over {EDIT_LIST_LIMIT:,} characters, so **Edit list** is off here. Use Add and Remove, or edit it on [the website]({self.website})."
+            if too_long_for_modal
+            else ""
+        )
         container.add_item(
             discord.ui.TextDisplay(
                 "### Keywords\nA keyword is counted every time someone says it in a tracked channel, unless its own rule says otherwise: pick one below to change how it matches, where and whose messages it counts, and its alerts.\n\n"
-                f"**Tracked ({len(self.keywords)}):**\n{listed}{note}"
+                f"**Tracked ({shown}):**\n{listed}{note}"
             )
         )
 
-        if self.keywords:
-            # The same page of keywords as the rule picker (25 at a time). A label or value is cut at 100 characters, so a longer keyword is left out here: its cut-off value would match nothing when removed. Edit list and Remove all handle those.
-            start, end = self.keyword_window()
-            options = [discord.SelectOption(label=kw, value=kw) for kw in self.keywords[start:end] if len(kw) <= 100]
-            if options:
-                remove_select = discord.ui.Select(
-                    placeholder="Remove keywords", options=options, min_values=1, max_values=len(options)
-                )
-                remove_select.callback = self._on_keywords_removed
-                container.add_item(discord.ui.ActionRow(remove_select))
-            picker = self.keyword_picker()
-            if picker is not None:
-                container.add_item(picker)
-            pages = self.keyword_pages()
-            if pages is not None:
-                container.add_item(pages)
+        if self.pending_confirmation == "clear_keywords" and self.keywords:
+            self._confirmation(
+                container,
+                f"**Remove all {len(self.keywords)} keyword(s)?**\nTheir rules and alerts are deleted, and nothing counts them from then on. What they counted so far stays, and shows again if you add them back.",
+                "Remove them",
+                discord.ButtonStyle.danger,
+                self._clear_all_keywords,
+            )
+            return
+
+        for row in (self.keyword_shortcut(), self.keyword_remover(), self.keyword_picker(), self.keyword_pages()):
+            if row is not None:
+                container.add_item(row)
 
         container.add_item(
             discord.ui.ActionRow(
@@ -384,7 +423,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
                     "Edit list", discord.ButtonStyle.primary, self._open_bulk_keyword_modal, disabled=too_long_for_modal
                 ),
                 make_button(
-                    "Remove all", discord.ButtonStyle.danger, self._clear_all_keywords, disabled=not self.keywords
+                    "Remove all",
+                    discord.ButtonStyle.danger,
+                    self._prompt("clear_keywords"),
+                    disabled=not self.keywords,
                 ),
             )
         )
@@ -403,7 +445,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             self._confirmation(
                 container,
                 "**Reset everything?** Pick what to delete. It can't be undone.\n"
-                "- **Stats and settings:** every member's counts (words, messages, attachments, emojis, keywords and voice time), who has been analyzed, the tracked and ignored channels and the keyword list. The swear jar stays.\n"
+                "- **Stats and settings:** every member's counts (words, messages, attachments, emojis, keywords and voice time), who has been analyzed, the tracked and ignored channels, the keyword list and its rules, every other counting and display setting, the server banner's settings and the numbers on the website's Analytics page. The swear jar stays.\n"
                 "- **Swear jar:** its settings, word list, channel rules, goal, balances, fines and swear counts. Stats and tracking stay.\n"
                 "- **Both:** everything above.",
                 "Reset stats and settings",
@@ -441,16 +483,24 @@ class SettingsMenuView(RulesPages, SectionMenu):
             )
             return
 
-        # min_values=0 lets the admin clear a pick, which falls back to everyone for the member and the whole server for the channel.
-        user_select = discord.ui.UserSelect(placeholder="Pick a member", min_values=0, max_values=1)
+        # min_values=0 lets the admin take a pick off, which falls back to everyone for the member and the whole server for the channel. Discord only offers that for a pick that is shown.
+        user_select = discord.ui.UserSelect(
+            placeholder="Pick a member",
+            min_values=0,
+            max_values=1,
+            default_values=[discord.Object(id=self.selected_reset_user_id)] if self.selected_reset_user_id else [],
+        )
         user_select.callback = self._on_reset_user_selected
         container.add_item(discord.ui.ActionRow(user_select))
 
         channel_select = discord.ui.ChannelSelect(
             placeholder="Pick a channel (optional)",
-            channel_types=TRACKABLE_CHANNEL_TYPES,
+            channel_types=list(TRACKABLE_CHANNEL_TYPES),
             min_values=0,
             max_values=1,
+            default_values=[discord.Object(id=self.selected_reset_channel_id)]
+            if self.selected_reset_channel_id
+            else [],
         )
         channel_select.callback = self._on_reset_channel_selected
         container.add_item(discord.ui.ActionRow(channel_select))
@@ -474,14 +524,31 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     async def _dismiss_update_notice(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         await self.bot.db.dismiss_update_notice(self.guild.id)
-        self.status_banner = ("Hidden. The update note won't show again, here or on the website.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction,
+            status_banner=("Hidden. The update note won't show again, here or on the website.", SUCCESS_COLOR),
+        )
+
+    async def _open_swear_jar(self, interaction: discord.Interaction) -> None:
+        """Puts the swear jar's settings (/swearjar settings) on this message, with a button back to these."""
+        # Imported at the press, so it is the class of the swear jar extension that is loaded then.
+        from cogs.swear_jar import JarSettingsView
+
+        cog = self.bot.get_cog("SwearJar")
+        if cog is None:
+            text = "The swear jar isn't loaded right now. Try again in a minute."
+            await send_ephemeral(interaction, error_view(text))
+            return
+        jar = JarSettingsView(cog, self.guild, self.author_id, viewer=self.viewer)
+        await self.open_menu(interaction, jar, back="Back to /settings")
 
     async def _btn_enable_whole_server(self, interaction: discord.Interaction) -> None:
-        # Whole server replaces a list of picked channels, so ask first. With no picked channels there is nothing to lose.
-        if any(cid != 1 for cid in self.watched_ids):
+        await acknowledge(interaction, "a press in /settings")
+        # Whole server replaces a list of picked channels, so ask first. With no picked channels there is nothing to lose. The list is read now, because channels may have been picked elsewhere since this page was drawn.
+        watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
+        if any(cid != 1 for cid in watched_ids):
             await self._prompt("whole_server")(interaction)
         else:
             await self._confirm_whole_server(interaction)
@@ -492,105 +559,121 @@ class SettingsMenuView(RulesPages, SectionMenu):
             swear_jar.invalidate(self.guild.id)
 
     async def _confirm_whole_server(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        # Already answered when it comes straight from `_btn_enable_whole_server`.
+        await acknowledge(interaction, "a press on Switch to whole server")
         await self.bot.db.enable_whole_server(self.guild.id)
         self._invalidate_jar()
-        self.pending_confirmation = None
-        self.status_banner = ("Whole server mode is on. Every channel is counted now.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        # Warms the tracking-config cache for the redraw right below.
+        _, ignored = await self.bot.db.get_guild_tracking_config(self.guild.id)
+        but = f", except the {len(ignored)} on the ignore list" if ignored else ""
+        await self.refresh_and_edit(
+            interaction,
+            pending_confirmation=None,
+            status_banner=(f"Whole server mode is on. Every channel is counted now{but}.", SUCCESS_COLOR),
+        )
 
     async def _switch_to_specific_mode(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        # This only removes the whole-server row, so with no channels picked yet nothing is counted until some are added.
+        await acknowledge(interaction, "a press in /settings")
         await self.bot.db.switch_to_specific_mode(self.guild.id)
         self._invalidate_jar()
-        self.status_banner = ("Switched to specific channels. Pick what to track below.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        # Warms the tracking-config cache for the redraw right below.
+        watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
+        if watched_ids:
+            banner = ("Specific channels are tracked now, the ones below.", SUCCESS_COLOR)
+        else:
+            banner = ("Switched to specific channels. Nothing is counted until you pick some below.", WARNING_COLOR)
+        await self.refresh_and_edit(interaction, channel_offset=0, status_banner=banner)
 
     async def _confirm_disable_server(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        await self.bot.db.disable_server_tracking(self.guild.id)
-        self._invalidate_jar()
-        self.pending_confirmation = None
-        self.status_banner = ("Tracking is off.", WARNING_COLOR)
-        await self.refresh_and_edit(interaction)
+        await acknowledge(interaction, "a press in /settings")
+        # As on the website, only an analysis that is running now refuses this.
+        if analysis_running(self.bot, self.guild.id):
+            said = ANALYSIS_BUSY_MESSAGE
+        else:
+            await self.bot.db.disable_server_tracking(self.guild.id)
+            self._invalidate_jar()
+            said = "Tracking is off."
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=(said, WARNING_COLOR))
 
     async def _on_channels_added(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         selected = self._selected_ids(interaction)
-        listed = ", ".join(format_channel_or_category(self.guild, cid) for cid in selected)
+        listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
         if self.is_whole_server:
-            await self.bot.db.add_ignored_channels(self.guild.id, selected)
-            self.status_banner = (f"Now ignoring: {listed}", SUCCESS_COLOR)
+            saved = await self.bot.db.add_ignored_channels(self.guild.id, selected)
+            done = f"Now ignoring: {listed}"
         else:
-            await self.bot.db.add_watched_channels(self.guild.id, selected)
-            self.status_banner = (f"Now tracking: {listed}", SUCCESS_COLOR)
+            saved = await self.bot.db.add_watched_channels(self.guild.id, selected)
+            done = f"Now tracking: {listed}"
+        await self._list_changed(interaction, saved, (done, SUCCESS_COLOR))
+
+    async def _list_changed(self, interaction: discord.Interaction, saved: bool, done: Banner) -> None:
+        """Redraws after modifying tracked or ignored channels. `saved` is False when the tracking mode changed elsewhere since the page rendered, meaning the edit targeted an inactive list."""
         self._invalidate_jar()
-        await self.refresh_and_edit(interaction)
+        # A change to the list drops a question about it that was still on its way to the screen.
+        await self.refresh_and_edit(
+            interaction, pending_confirmation=None, status_banner=done if saved else (MODE_CHANGED, WARNING_COLOR)
+        )
 
     async def _on_channels_removed(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         selected = self._selected_ids(interaction)
-        listed = ", ".join(format_channel_or_category(self.guild, cid) for cid in selected)
+        listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         if self.is_whole_server:
-            await self.bot.db.remove_ignored_channels(self.guild.id, selected)
-            self.status_banner = (f"No longer ignoring: {listed}", SUCCESS_COLOR)
+            saved = await self.bot.db.remove_ignored_channels(self.guild.id, selected)
+            done = f"No longer ignoring: {listed}"
         else:
-            await self.bot.db.remove_watched_channels(self.guild.id, selected)
-            self.status_banner = (f"No longer tracking: {listed}", SUCCESS_COLOR)
-        self._invalidate_jar()
-        await self.refresh_and_edit(interaction)
+            saved = await self.bot.db.remove_watched_channels(self.guild.id, selected)
+            done = f"No longer tracking: {listed}"
+            # Warms the tracking-config cache for the redraw right below.
+            watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
+            if not watched_ids:
+                gone = f"{done}\nThat was the last one, so tracking is off now and nothing is counted."
+                await self._list_changed(interaction, saved, (gone, WARNING_COLOR))
+                return
+        await self._list_changed(interaction, saved, (done, SUCCESS_COLOR))
 
     async def _clear_all_channels(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         if self.is_whole_server:
-            await self.bot.db.clear_ignored_channels(self.guild.id)
-            self.status_banner = ("Ignore list cleared.", SUCCESS_COLOR)
+            saved = await self.bot.db.clear_ignored_channels(self.guild.id)
+            banner = ("Ignore list cleared. Every channel is counted now.", SUCCESS_COLOR)
         else:
-            await self.bot.db.clear_watched_channels(self.guild.id)
-            self.status_banner = ("Tracked list cleared.", WARNING_COLOR)
-        self._invalidate_jar()
-        await self.refresh_and_edit(interaction)
+            saved = await self.bot.db.clear_watched_channels(self.guild.id)
+            banner = ("Tracked list cleared, so nothing is counted now.", WARNING_COLOR)
+        await self._list_changed(interaction, saved, banner)
 
     async def _open_add_keyword_modal(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(AddKeywordModal(self))
+        await self.open_form(interaction, AddKeywordModal(self))
 
     async def _open_bulk_keyword_modal(self, interaction: discord.Interaction) -> None:
-        if len(", ".join(self.keywords)) > 2000:
-            await interaction.response.defer()
-            self.status_banner = (
-                "Your keyword list is over 2,000 characters, so it can't be edited in a Discord modal. Use Add, Remove, or the web dashboard.",
-                WARNING_COLOR,
-            )
-            await self.refresh_and_edit(interaction)
+        # Read now, because keywords may have been added elsewhere since this page was drawn.
+        keywords = await self.bot.db.get_keywords(self.guild.id)
+        if len(", ".join(keywords)) > EDIT_LIST_LIMIT:
+            too_long = f"Your keyword list is over {EDIT_LIST_LIMIT:,} characters, more than a form in Discord takes. Use Add and Remove, or edit it on the website."
+            await self.refresh_and_edit(interaction, status_banner=(too_long, WARNING_COLOR))
             return
-        await interaction.response.send_modal(BulkEditKeywordsModal(self, self.keywords))
-
-    async def _on_keywords_removed(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        removed = interaction.data.get("values", [])
-        await self.bot.db.remove_keywords(self.guild.id, removed)
-        self.status_banner = (f"Removed {len(removed)} keyword(s): {code_span(', '.join(removed))}", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.open_form(interaction, BulkEditKeywordsModal(self, keywords))
 
     async def _clear_all_keywords(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         await self.bot.db.clear_keywords(self.guild.id)
-        self.status_banner = ("All keywords removed.", WARNING_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction, pending_confirmation=None, status_banner=("All keywords removed.", WARNING_COLOR)
+        )
 
     async def _on_reset_user_selected(self, interaction: discord.Interaction) -> None:
         selected = self._selected_ids(interaction)
-        self.selected_reset_user_id = selected[0] if selected else None
-        self.status_banner = None
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction, selected_reset_user_id=selected[0] if selected else None, status_banner=None
+        )
 
     async def _on_reset_channel_selected(self, interaction: discord.Interaction) -> None:
         selected = self._selected_ids(interaction)
-        self.selected_reset_channel_id = selected[0] if selected else None
-        self.status_banner = None
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction, selected_reset_channel_id=selected[0] if selected else None, status_banner=None
+        )
 
     def _reset_scope_text(self) -> str:
         uid, cid = self.selected_reset_user_id, self.selected_reset_channel_id
@@ -601,81 +684,75 @@ class SettingsMenuView(RulesPages, SectionMenu):
         return f"everyone in <#{cid}>"
 
     async def _execute_scoped_reset(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        self.pending_confirmation = None
-        # Busy means an analysis is running or a saved run exists, and the reset is refused while either holds.
-        _, busy = await analysis_state(self.bot, self.guild.id)
-        if busy:
-            self.status_banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
-        elif self.selected_reset_user_id is not None or self.selected_reset_channel_id is not None:
-            forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
-            await self.bot.db.reset_counts(self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
-            forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
-            self.status_banner = (f"Reset all counts for {self._reset_scope_text()}.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        await acknowledge(interaction, "a press in /settings")
+        uid, cid = self.selected_reset_user_id, self.selected_reset_channel_id
+        if uid is None and cid is None:
+            # The picks can be cleared just before the question is asked.
+            refused = "Pick a member or a channel first."
+        else:
+            refused = await resets.reset_counts(self.bot, self.guild.id, user_id=uid, channel_id=cid)
+        if refused:
+            banner = (refused, WARNING_COLOR)
+        else:
+            banner = (f"Reset all counts for {self._reset_scope_text()}.", SUCCESS_COLOR)
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
     async def _execute_reanalysis(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        self.pending_confirmation = None
+        await acknowledge(interaction, "a press in /settings")
         uid = self.selected_reset_user_id
-        _, busy = await analysis_state(self.bot, self.guild.id)
-        if busy:
-            self.status_banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
+        refused = await resets.allow_reanalysis(self.bot, self.guild.id, user_id=uid)
+        if refused:
+            banner = (refused, WARNING_COLOR)
         else:
-            await self.bot.db.allow_reanalysis(self.guild.id, uid)
-            if uid is not None:
-                self.status_banner = (
-                    f"Cleared <@{uid}>'s counts. Run `/analyze_chat single_user` to rebuild them.",
-                    SUCCESS_COLOR,
-                )
-            else:
-                self.status_banner = (
-                    "Cleared every member's counts. Run `/analyze_chat whole_server` to rebuild them.",
-                    SUCCESS_COLOR,
-                )
-        await self.refresh_and_edit(interaction)
+            banner = (
+                f"Cleared <@{uid}>'s counts. Run `/analyze_chat single_user` to rebuild them."
+                if uid is not None
+                else "Cleared every member's counts. Run `/analyze_chat whole_server` to rebuild them.",
+                SUCCESS_COLOR,
+            )
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
     def _confirm_wipe_server(self, what: str) -> Callback:
         """Returns the button callback for one choice of `WIPES`: reset the stats and settings, the swear jar or both."""
         counts, jar, result = WIPES[what]
 
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
-            self.pending_confirmation = None
-            # Unlike the other resets, only a run going right now blocks this one, because it also deletes an interrupted run's saved progress (a swears run when the jar is reset, any other run when the stats are).
-            running, _ = await analysis_state(self.bot, self.guild.id)
-            if running:
-                self.status_banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
-                await self.refresh_and_edit(interaction)
+            await acknowledge(interaction, "a press in /settings")
+            refused = await resets.wipe_server(self.bot, self.guild.id, counts=counts, jar=jar)
+            if refused:
+                await self.refresh_and_edit(
+                    interaction, pending_confirmation=None, status_banner=(refused, WARNING_COLOR)
+                )
                 return
-            swear_jar = self.bot.get_cog("SwearJar") if jar else None
-            if swear_jar is not None:
-                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
-                swear_jar.forget(self.guild.id)
-            if counts:
-                forget_voice(self.bot, self.guild.id)
-            await self.bot.db.reset_entire_server(self.guild.id, counts=counts, jar=jar)
-            if counts:
-                forget_voice(self.bot, self.guild.id)
-            if swear_jar is not None:
-                swear_jar.forget(self.guild.id)
-            elif counts:
-                self._invalidate_jar()
-            if counts:
-                self.selected_reset_user_id = None
-                self.selected_reset_channel_id = None
-                self.active_tab = "overview"
-            self.status_banner = (result, SUCCESS_COLOR)
-            await self.refresh_and_edit(interaction)
+            start_over = (
+                {
+                    "selected_reset_user_id": None,
+                    "selected_reset_channel_id": None,
+                    "keyword_name": None,
+                    "keyword_offset": 0,
+                    "waiting_mode": None,
+                    "active_tab": "overview",
+                }
+                if counts
+                else {}
+            )
+            await self.refresh_and_edit(
+                interaction, pending_confirmation=None, status_banner=(result, SUCCESS_COLOR), **start_over
+            )
 
         return callback
 
 
-class LeaderboardPaginator(ButtonPaginator):
+class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
     """Pages of ranked members for one metric, with a podium picture on the first page and a row of buttons to switch metric.
 
-    Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric calls `load` again. All time for the server or one channel reads the running totals directly; a category or a time frame goes through the lookups (cogs/utils/lookup.py), the same numbers /count gives. Swears are kept all time only, so their tab ignores the time frame and says so.
+    Build it, call `await load(category)` to query the database and populate the pages, then call `start`. Switching metrics loads the new tab before editing the message. Numbers come from `cogs/utils/lookup.py` (shared with /count) and are re-queried on every switch, while avatars and podium renders stay cached while the board is open. Swears are all-time only, so that tab ignores the time frame and notes it.
     """
+
+    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium", "window", "names", "off")
+    tabs = LEADERBOARDS
+    # The characters a page of the keywords tab may use for its keywords and members, which leaves the heading and footer theirs in a message.
+    KEYWORDS_ROOM = 3000
 
     def __init__(
         self,
@@ -687,113 +764,122 @@ class LeaderboardPaginator(ButtonPaginator):
         | discord.VoiceChannel
         | discord.StageChannel
         | discord.CategoryChannel
+        | discord.Thread
         | None = None,
         timeframe: str = "all",
         utc_offset: int = 0,
         include_left: bool = True,
+        viewer: discord.Member | None = None,
     ) -> None:
-        super().__init__([], author_id=author_id)
+        """`viewer` is the member who alone sees the board, or None when everybody can. A category ranks the channels the readers can see when a board is read, and a thread stands for its channel."""
+        super().__init__(author_id=author_id)
         self.denied_message = "Only the person who ran /leaderboard can use these buttons."
         self.bot = bot
         self.guild = guild
         self.channel = channel
         self.is_category = isinstance(channel, discord.CategoryChannel)
-        self.channel_ids, _ = lookup.expand_channels(guild, channel.id if channel else None)
+        self.viewer = viewer
+        self.picked_id, self.place_note = lookup.picked_channel(channel)
+        self.channel_ids, self.place_label = lookup.expand_channels(guild, self.picked_id)
         self.window = lookup.window(timeframe, utc_offset)
         self.timeframe = timeframe
         self.utc_offset = utc_offset
         self.include_left = include_left
         self.note = ""
-        self.category = "words"
+        # On an empty board whose metric the server doesn't count, what to say about it.
+        self.off = ""
         self.entry_count = 0
         self.podium: bytes | None = None
-        self.history: list[tuple[str, str]] = []
-        self._history_loaded = False
-        self._history_channel_id: int | None = None
+        # The names of the first page's members, as they are written in Discord.
+        self.names: dict[int, str] = {}
+        # The channel's months as a field for the first page, or None until they are read.
+        self.history: list[tuple[str, str]] | None = None
+        # What a podium needs again when its tab is opened again: the avatars that arrived, and each tab's last podium with what is on it.
+        self._faces: dict[int, bytes] = {}
+        self._podiums: dict[str, tuple[list[tuple[str, bytes | None, str]], bytes]] = {}
 
-    async def load(self, category: str) -> None:
-        self.category = category
-        self.current_page = 0
-        channel_id = self.channel.id if self.channel else None
+    def _history_field(self, months: list[tuple[int, ...]]) -> list[tuple[str, str]]:
+        lines = [
+            f"**{calendar.month_name[month]} {year}**: {activity_line(*counts, bold=False)}"
+            + (f" · {lookup.amount('voice', seconds)} in voice" if seconds else "")
+            for year, month, *counts, seconds in months[:24]
+        ]
+        if len(months) > 24:
+            lines.append(f"…and {len(months) - 24} more month(s)")
+        return [("Monthly history, newest first", "\n".join(lines))] if lines else []
 
-        if not self._history_loaded or self._history_channel_id != channel_id:
-            self.history = []
-            if self.channel is not None and not self.is_category:
-                rows = await self.bot.db.get_channel_monthly_breakdown(self.guild.id, self.channel.id)
-                if rows:
-                    shown_rows = rows[:24]
-                    lines = [
-                        f"**{calendar.month_name[month]} {year}**: {activity_line(words, messages, attachments, emojis, bold=False)}"
-                        for year, month, words, messages, attachments, emojis in shown_rows
-                    ]
-                    if len(rows) > 24:
-                        lines.append(f"…and {len(rows) - 24} more month(s)")
-                    self.history = [("Monthly history, newest first", "\n".join(lines))]
-            self._history_loaded = True
-            self._history_channel_id = channel_id
-
-        simple = self.window.kind == "all" and not self.is_category
-        self.note = ""
-        if category == lookup.OVERALL:
-            result = await lookup.overall(
-                self.bot.db,
-                lookup.Query(
-                    self.guild.id, "messages", self.channel_ids, timeframe=self.timeframe, utc_offset=self.utc_offset
-                ),
-            )
-            entries = result.rows
-            self.note = result.note
-            size = 10
-        elif category == "keywords":
-            entries: list = (
-                await self.bot.db.get_keyword_leaders(self.guild.id, channel_id)
-                if simple
-                else await lookup.keyword_leaders(self.bot.db, self.guild.id, self.channel_ids, self.window)
-            )
+    async def read(self, category: str) -> dict[str, Any]:
+        """Reads one board and draws its podium. The channel's history comes with the first board that shows it, and is kept for the others, since it is the same for each."""
+        channel_ids, left_out = self.channels_now(self.channel_ids)
+        # Worked out for every read, because a board can stay open past midnight.
+        win = lookup.window(self.timeframe, self.utc_offset)
+        notes = []
+        if category == "keywords":
+            board = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win)
+            entries: list = [(ranking.keyword, ranking.rows) for ranking in board.rankings]
+            notes.append(board.note)
             size = 5
-        elif simple or (category == "swears" and not self.is_category):
-            entries = await self.bot.db.get_leaderboard(category, self.guild.id, channel_id)
-            size = 10
-            if not simple:
-                self.note = "Swears are counted all time only."
         else:
-            timeframe = "all" if category == "swears" else self.timeframe
-            if category == "swears" and self.window.kind != "all":
-                self.note = "Swears are counted all time only."
-            result = await lookup.run(
-                self.bot.db,
-                lookup.Query(
-                    self.guild.id,
-                    category,
-                    self.channel_ids,
-                    timeframe=timeframe,
-                    view="members",
-                    utc_offset=self.utc_offset,
-                ),
+            swears = category == "swears"
+            query = lookup.Query(
+                self.guild.id,
+                "messages" if category == lookup.OVERALL else category,
+                channel_ids,
+                timeframe="all" if swears else self.timeframe,
+                view="members",
+                utc_offset=self.utc_offset,
+                history_of=None if self.history is not None or self.is_category else self.picked_id,
             )
+            result = await (lookup.overall if category == lookup.OVERALL else lookup.run)(self.bot.db, query)
+            if self.history is None:
+                self.history = self._history_field(result.history)
             entries = result.rows
-            self.note = " ".join(part for part in (self.note, result.note) if part)
+            if swears and win.kind != "all":
+                notes.append("Swears are counted all time only.")
+            notes.append(result.note)
+            notes.append(lookup.cut_note(entries))
             size = 10
         if not self.include_left:
             if category == "keywords":
-                entries = [
-                    (keyword, [(uid, n) for uid, n in users if self.guild.get_member(uid) is not None])
-                    for keyword, users in entries
-                ]
+                entries = [(keyword, lookup.still_here(self.guild, users)) for keyword, users in entries]
                 entries = [(keyword, users) for keyword, users in entries if users]
             else:
-                entries = [(uid, n) for uid, n in entries if self.guild.get_member(uid) is not None]
-        self.entry_count = len(entries)
-        self.set_pages([entries[i : i + size] for i in range(0, len(entries), size)] or [[]])
-        self.podium = await self._draw_podium(entries[:3]) if category != "keywords" and entries else None
+                entries = lookup.still_here(self.guild, entries)
+        off = ""
+        if not entries:
+            off = lookup.turned_off(category, (await self.bot.db.get_rules(self.guild.id)).settings)
+        names, podium = {}, None
+        if category != "keywords" and entries:
+            # Names and pictures can each keep Discord busy for over a second, so they are fetched side by side.
+            names, *_ = await asyncio.gather(
+                display_names(self.bot, self.guild, [uid for uid, _ in entries[:size]]),
+                *(self._fetch_face(uid) for uid, _ in entries[:3]),
+            )
+            podium = await self._draw_podium(category, entries[:3], names)
+        return {
+            "pages": [entries[i : i + size] for i in range(0, len(entries), size)] or [[]],
+            "entry_count": len(entries),
+            "note": " ".join(part for part in (*notes, self.place_note, left_out) if part),
+            "podium": podium,
+            "window": win,
+            "names": names,
+            "off": off,
+        }
 
-    async def _draw_podium(self, top: list[tuple[int, int]]) -> bytes:
-        names = await display_names(self.bot, self.guild, [uid for uid, _ in top])
-        people = [self.guild.get_member(uid) or self.bot.get_user(uid) for uid, _ in top]
-        faces = await asyncio.gather(*(cards.avatar(person) for person in people))
-        entries = [(names[uid], face, lookup.amount(self.category, count)) for (uid, count), face in zip(top, faces)]
-        # Pillow is synchronous, so the picture is drawn in a thread.
-        return await asyncio.to_thread(cards.podium, entries)
+    async def _fetch_face(self, user_id: int) -> None:
+        """Keeps a member's avatar for the podiums. One that didn't arrive is asked for again with the next board they lead."""
+        if user_id not in self._faces:
+            face = await cards.avatar(self.guild.get_member(user_id) or self.bot.get_user(user_id))
+            if face is not None:
+                self._faces[user_id] = face
+
+    async def _draw_podium(self, category: str, top: list[tuple[int, int]], names: dict[int, str]) -> bytes:
+        entries = [(names[uid], self._faces.get(uid), lookup.amount(category, count)) for uid, count in top]
+        drawn = self._podiums.get(category)
+        if drawn is None or drawn[0] != entries:
+            # Pillow is synchronous, so the picture is drawn in a thread.
+            drawn = self._podiums[category] = (entries, await asyncio.to_thread(cards.podium, entries))
+        return drawn[1]
 
     async def get_page_kwargs(self, page: Any, skip_formatting: bool = False) -> dict[str, Any]:
         kwargs = await super().get_page_kwargs(page, skip_formatting)
@@ -802,54 +888,55 @@ class LeaderboardPaginator(ButtonPaginator):
             kwargs["files"] = [cards.picture_file(self.podium, cards.PODIUM_FILE)]
         return kwargs
 
-    async def acknowledge_press(self, interaction: discord.Interaction) -> None:
-        # Name lookups and the podium can run past 3 seconds, so answer the click first and edit the message afterwards.
-        if not interaction.response.is_done():
-            await acknowledge(interaction, "a leaderboard button press")
-
     async def format_page(self, chunk: list) -> discord.ui.Container:
-        where = (
-            (f"the {self.channel.name} category" if self.is_category else self.channel.mention)
-            if self.channel
-            else "this server"
-        )
+        where = self.place_label if self.channel else "this server"
         fields: list[tuple[str, str]] = []
-        if self.category == "keywords":
+        if self.active_tab == "keywords":
             description = f"Who says each keyword most in {where}"
             if not chunk:
-                description += "\n\nNo keyword use recorded yet."
+                description += f"\n\nNo keyword use recorded yet. {self.off}".rstrip()
             names = await member_names(self.bot, self.guild, [uid for _, users in chunk for uid, _ in users[:10]])
-            for keyword, users in chunk:
-                top = users[:10]
-                fields.append(
+            # Ten members for each keyword, or as many as leave every keyword of the page whole.
+            for most in range(10, 0, -1):
+                fields = [
                     (
                         code_span(keyword),
                         "\n".join(
-                            f"{rank_prefix(rank)} **{names[uid]}** · {count:,}"
-                            for rank, (uid, count) in enumerate(top, start=1)
+                            f"{rank_prefix(rank)} **{names[uid]}** · {count:,}{you(uid, self.author_id)}"
+                            for rank, (uid, count) in enumerate(users[:most], start=1)
                         ),
                     )
-                )
+                    for keyword, users in chunk
+                ]
+                if sum(len(part) for field in fields for part in field) <= self.KEYWORDS_ROOM:
+                    break
             footer = f"{self.entry_count} keyword(s)"
         else:
             start = self.current_page * 10 + 1
-            names = await member_names(self.bot, self.guild, [uid for uid, _ in chunk])
+            unnamed = [uid for uid, _ in chunk if uid not in self.names]
+            names = self.names | await display_names(self.bot, self.guild, unnamed)
             lines = [
-                f"{rank_prefix(rank)} **{names[uid]}** · {lookup.amount(self.category, count)}"
+                f"{rank_prefix(rank)} **{safe_name(names[uid])}** · {lookup.amount(self.active_tab, count)}{you(uid, self.author_id)}"
                 for rank, (uid, count) in enumerate(chunk, start=start)
             ]
-            description = f"Top members in {where}\n\n" + ("\n".join(lines) or "Nothing recorded yet.")
+            nothing = f"Nothing recorded yet. {self.off}".rstrip()
+            description = f"Top members in {where}\n\n" + ("\n".join(lines) or nothing)
             footer = f"{self.entry_count} member(s)"
+            ranked = (row for page in self.pages for row in page)
+            if place := lookup.own_place(ranked, self.author_id, chunk):
+                footer += f" · {place}"
+            if self.current_page == 0:
+                fields = self.history or []
 
         if self.note:
             footer += f" · {self.note}"
-        title = f"{LEADERBOARDS[self.category]} leaderboard"
-        if self.window.kind != "all" and not (self.category == "swears"):
+        title = f"{LEADERBOARDS[self.active_tab]} leaderboard"
+        if self.window.kind != "all" and self.active_tab != "swears":
             title += f" · {self.window.label}"
         container = create_v2_container(
             title=title,
             description=description,
-            fields=(fields + self.history) or None,
+            fields=fields or None,
             footer=footer,
             color=BRAND_COLOR,
         )
@@ -857,36 +944,27 @@ class LeaderboardPaginator(ButtonPaginator):
             return container
         picture = cards.gallery(
             cards.PODIUM_FILE,
-            f"The top three for {self.category} on podium blocks on Cradle Station's observation deck",
+            f"The top three for {LEADERBOARDS[self.active_tab].lower()} on podium blocks on Cradle Station's observation deck",
         )
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
 
-    def extra_rows(self) -> list[discord.ui.ActionRow]:
-        return tab_rows(LEADERBOARDS, self.category, self._switch_to)
 
-    def _switch_to(self, category: str) -> Callback:
-        async def callback(interaction: discord.Interaction) -> None:
-            await acknowledge(interaction, "a leaderboard tab press")
-            async with self._update_lock:
-                await self.load(category)
-                await self._apply_page(interaction)
-
-        return callback
-
-
-class UpdateNoteView(discord.ui.LayoutView):
+class UpdateNoteView(RedrawnView):
     """The update note (rules.UPDATE_NOTE), sent privately after a command, with a button that hides it for the whole server."""
 
-    def __init__(self, bot: commands.Bot) -> None:
-        super().__init__(timeout=600)
-        self.bot = bot
-        self.draw()
+    SHOWN = ("hidden",)
+    HIDDEN = "Hidden. The update note won't show again in this server, here, in /settings or on the website."
 
-    def draw(self, done: str | None = None) -> None:
+    def __init__(self, bot: commands.Bot, author_id: int) -> None:
+        super().__init__(author_id=author_id, needs_manager=True)
+        self.bot, self.hidden = bot, False
+        self.build()
+
+    def build(self) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
-        if done:
-            container.add_item(discord.ui.TextDisplay(done))
+        if self.hidden:
+            container.add_item(discord.ui.TextDisplay(self.HIDDEN))
         else:
             container.add_item(discord.ui.TextDisplay(UPDATE_NOTE))
             container.add_item(
@@ -899,16 +977,16 @@ class UpdateNoteView(discord.ui.LayoutView):
             )
         self.add_item(container)
 
+    def not_shown(self, shown: dict[str, Any]) -> discord.ui.LayoutView:
+        # It is hidden by then, whatever this message still shows.
+        return create_v2_view("Update note", self.HIDDEN, color=SUCCESS_COLOR)
+
     async def _hide(self, interaction: discord.Interaction) -> None:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
-        await interaction.response.defer()
-        await self.bot.db.dismiss_update_notice(interaction.guild.id)
-        self.draw("Hidden. The update note won't show again in this server, here, in /settings or on the website.")
-        self.stop()
-        await interaction.edit_original_response(view=self)
+        async def dismissed() -> dict[str, Any]:
+            await self.bot.db.dismiss_update_notice(interaction.guild.id)
+            return {"hidden": True}
+
+        await self.end_with(interaction, dismissed)
 
 
 class Counter_Cmds(commands.Cog):
@@ -921,7 +999,7 @@ class Counter_Cmds(commands.Cog):
     async def on_app_command_completion(
         self, interaction: discord.Interaction, command: app_commands.Command | app_commands.ContextMenu
     ) -> None:
-        """After any command finishes, sends the update note privately to a member who can manage the server (and so run /analyze_chat), once, while the server still has it. It is saved as seen only once it was sent, so a member it couldn't reach gets it after their next command, and a restart never shows it again to one it reached. /settings shows the note itself, so using it counts as seen."""
+        """After any command finishes, sends the update notice ephemerally to managers who haven't seen it yet (while the server still has an active notice). Recorded as seen only after a successful send so missed deliveries retry on the next command and restarts don't repeat it. Opening `/settings` shows the notice inline and marks it seen."""
         if interaction.guild is None or manager_check_error(interaction):
             return
         key = (interaction.guild.id, interaction.user.id)
@@ -939,8 +1017,9 @@ class Counter_Cmds(commands.Cog):
                 response = getattr(interaction, "response", None)
                 if response is not None and not response.is_done():
                     return
+                note = UpdateNoteView(self.bot, interaction.user.id)
                 try:
-                    await interaction.followup.send(view=UpdateNoteView(self.bot), ephemeral=True)
+                    note.message = await interaction.followup.send(view=note, ephemeral=True, wait=True)
                 except Exception:
                     # A command answered with a form, or whose answer expired, can't take a follow-up; the member gets the note after their next command instead.
                     return
@@ -969,7 +1048,7 @@ class Counter_Cmds(commands.Cog):
 
         # Reading the settings can take longer than the 3 seconds Discord gives a first reply, so defer first. The menu is private either way.
         await interaction.response.defer(ephemeral=True)
-        menu = SettingsMenuView(self.bot, interaction.guild, interaction.user.id)
+        menu = SettingsMenuView(self.bot, interaction.guild, interaction.user.id, viewer=interaction.user)
         await menu.load_state()
         menu.build_ui()
         menu.message = await interaction.followup.send(view=menu, ephemeral=True, wait=True)
@@ -978,12 +1057,12 @@ class Counter_Cmds(commands.Cog):
         name="leaderboard",
         description="Leaderboards for words, messages, attachments, emojis, voice time, overall, keywords and swears",
         extras={
-            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank every channel in it. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch; swears are always all time. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone. It works once tracking is on in /settings.",
+            "details": "Shows the server's top members: the top three on a pixel-art podium on Cradle Station's observation deck with their avatars, followed by ten members per page. Switch between words, messages, attachments (files, stickers and links), emojis, voice time (when enabled in /settings), overall (a point per message and per minute in voice), keywords and swears with the tab buttons, and page through with Previous and Next. Pass `metric` to jump straight to a tab; the keywords tab shows top speakers for each tracked keyword. Pick a channel to rank only that channel (with its month-by-month history under the first ten), or a category to rank the channels inside it visible to everyone reading the reply. Threads count under their parent channel, so picking one ranks the whole channel. Your own line is marked, and your rank appears below pages you aren't on. Filter by time frame (today, the last 7 or 30 days, this or last month, this year; days in the server's time zone, months in UTC); swears are always all time. Boards rank up to the top 1,000 members and show former members by name unless the server hides them. Only you can use the buttons, and nobody is pinged. Set `private` to view it privately; lookups for a channel not everyone can see are always private unless asked in a channel the same people can see. Requires tracking to be on in /settings.",
             "bot_perms": ("Attach Files, for the podium"),
         },
     )
     @app_commands.describe(
-        channel="Only count activity in this channel, or in every channel of this category",
+        channel="Only count activity in this channel, or in the channels of this category",
         metric="The leaderboard to open on",
         timeframe="Only count this stretch of time (all time if left out, or the server's default)",
         private="Only you see the leaderboard",
@@ -1000,6 +1079,7 @@ class Counter_Cmds(commands.Cog):
         | discord.VoiceChannel
         | discord.StageChannel
         | discord.CategoryChannel
+        | discord.Thread
         | None = None,
         metric: str | None = None,
         timeframe: str | None = None,
@@ -1008,10 +1088,13 @@ class Counter_Cmds(commands.Cog):
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
+        if channel is not None and not lookup.can_ask_about(interaction.user, channel):
+            await interaction.response.send_message(view=error_view(lookup.CANT_ASK), ephemeral=True)
+            return
         # can_attach answers the interaction itself when it fails, so it comes before the defer.
         if not await can_attach(interaction, "Can't show the leaderboard here"):
             return
-        hidden, why = await reply_privately(self.bot, interaction, private)
+        hidden, why = await lookup.answer_privately(self.bot, interaction, private, channel)
         # The tracking check, loading the rankings and drawing the podium can take longer than the 3 seconds a slash command gets, so defer before any of them.
         await interaction.response.defer(ephemeral=hidden)
         if not await self.bot.db.has_tracking_enabled(interaction.guild.id):
@@ -1026,6 +1109,7 @@ class Counter_Cmds(commands.Cog):
             timeframe=timeframe or settings.default_timeframe,
             utc_offset=settings.utc_offset,
             include_left=settings.include_left,
+            viewer=interaction.user if hidden else None,
         )
         await paginator.load(metric or "words")
         await paginator.start(interaction)

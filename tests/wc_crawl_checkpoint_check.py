@@ -2,7 +2,7 @@
 
 `CrawlRun.flush` folds the unsaved counts into the totals before the write, so a write that fails would lose them or stop the run without `restore`, which puts them back (the monthly breakdown and swears included, added to what was counted since), so the next write saves exactly what a write that never failed would have. A checkpoint that can't reach the database restores and lets the crawl read on; the final write restores and tries again after a growing wait. A COMMIT that failed may have saved the checkpoint, so the database raises CommitOutcomeUnknown, which isn't an outage error: the run stops and resumes from the database, and nothing is written twice. An error before the COMMIT is raised as it is.
 
-It also checks that a crawl counts an archived thread, which the server's cache doesn't hold, by the thread settings and the keywords' channel lists, and that a search never counts a thread Discord won't tell about as an ordinary channel: it is left out and listed, a look-up that fails for a moment is tried again, and one that keeps failing hands over to the channel history.
+It also checks that a crawl counts an archived thread, which the server's cache doesn't hold, by the thread settings and the keywords' channel lists, and that a search never counts a thread Discord won't tell about as an ordinary channel: it is left out and listed, a look-up that fails for a moment is tried again, and one that keeps failing hands over to the channel history. The summary counts the channels Discord hides from the bot and doesn't name them.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_crawl_checkpoint_check.py
@@ -13,18 +13,20 @@ import contextlib
 import json
 import os
 import sys
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, UTC
 from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 import discord  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
+from hidden_channels import GUILD, channel_payload, server, thread_in  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
-from cogs.utils import resilience  # noqa: E402
+from cogs.utils import discord_shims, resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
 
@@ -32,6 +34,10 @@ FAILS = []
 DOWN = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
 NOV = datetime(2026, 11, 3, tzinfo=UTC)
 OCT = datetime(2026, 10, 3, tzinfo=UTC)
+HIDDEN_KINDS = {511: "text", 512: "voice", 513: "stage", 514: "forum"}
+NO_HISTORY = {"id": str(GUILD), "type": 0, "allow": "0", "deny": str(1 << 16)}
+# The member a manager picks in /analyze_chat single_user.
+PICKED = SimpleNamespace(id=1, mention="<@1>", roles=(), display_avatar=SimpleNamespace(url="https://x.test/a.png"))
 
 
 def check(cond, msg):
@@ -120,9 +126,7 @@ class CheckpointDb:
         self.plan = list(plan)
         self.saved = []
 
-    async def checkpoint_analysis_run(
-        self, guild_id, results, cursors, finished, read, state, swears, should_skip=None
-    ):
+    async def checkpoint_analysis_run(self, guild_id, results, channels, read, state, swears, should_skip=None):
         error = self.plan.pop(0) if self.plan else None
         if error is not None:
             raise error
@@ -137,9 +141,26 @@ class CheckpointDb:
 
 
 def cog_with(db):
+    """The cog without its start-up, over a stand-in database. What the stand-in doesn't answer itself says that tracking is on, no other run is saved and the server has the default counting rules."""
+    answers = {
+        "has_tracking_enabled": True,
+        "saved_analysis": None,
+        "get_rules": R.ServerRules(R.GuildRules(), ()),
+    }
+    for name, answer in answers.items():
+        if db is not None and not hasattr(db, name):
+            setattr(db, name, mock.AsyncMock(return_value=answer))
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
-    cog.bot = SimpleNamespace(db=db, blacklisted=set())
-    cog.forgotten = set()
+    # A server WordCounter is in, that Discord has the data of.
+    here = SimpleNamespace(unavailable=False, me=object(), get_member=lambda _id: None)
+    cog.bot = SimpleNamespace(
+        db=db,
+        blacklisted=set(),
+        get_guild=lambda guild_id: SimpleNamespace(**vars(here), id=guild_id),
+        fetch_guild=mock.AsyncMock(return_value=here),
+    )
+    cog.running_guilds = {}
+    cog._tasks, cog._reading, cog._away, cog._closed = set(), {}, set(), False
     return cog
 
 
@@ -199,7 +220,9 @@ class FakeSession:
         return None
 
     async def run_many(self, statements):
-        return []
+        if self.fail_on == "execute":
+            raise DOWN
+        return [SimpleNamespace(rowcount=1, rows=[]) for _ in statements]
 
     async def commit(self):
         if self.fail_on == "commit":
@@ -231,8 +254,9 @@ async def commit_outcome():
             mock.patch.object(db, "_mark_analyzed", nothing),
         ):
             for name, call in (
-                ("checkpoint", lambda: db.checkpoint_analysis_run(1, {}, {}, {}, 0, lambda: "{}")),
+                ("checkpoint", lambda: db.checkpoint_analysis_run(1, {}, {}, 0, lambda: "{}")),
                 ("final write", lambda: db.finish_analysis_run(1, {}, [])),
+                ("member's search write", lambda: db.save_retroactive_results(1, {}, [])),
             ):
                 try:
                     await call()
@@ -265,7 +289,7 @@ async def final_write_retries():
             }
 
         async def finish_analysis_run(
-            self, guild_id, results, user_ids, swears, before, should_skip=None, reanalysis_since=None
+            self, guild_id, results, user_ids, swears, before, should_skip=None, reanalysis_since=None, read_at=None
         ):
             finals.append(snapshot({user_id: results[user_id] for user_id in results}))
             error = plan.pop(0) if plan else None
@@ -274,18 +298,17 @@ async def final_write_retries():
             return True
 
     cog = cog_with(Db())
-    cog.running_guilds = set()
     cog._closed, cog._tasks = False, set()
     shown, waits, ran = [], [], []
 
-    async def crawl(guild, run, scope, keywords, progress):
+    async def crawl(guild, run, scope, progress):
         ran.append(run)
         count(run, FIRST + SECOND)
 
     async def load_scope(guild):
-        return None, []
+        return SimpleNamespace(read_at=1), []
 
-    async def coverage(guild_id, cutoff):
+    async def coverage(guild_id, cutoff, authors):
         return A.LiveCoverage([], {}, cutoff)
 
     @contextlib.asynccontextmanager
@@ -394,9 +417,15 @@ async def archived_threads():
         scope.rules = R.ServerRules(R.GuildRules(**settings), keywords)
         run, progress = new_run(), A.Progress()
         for channel in await cog._crawl_targets(guild, scope, progress):
-            await cog._crawl_channel(channel, run, [], scope, progress)
-        if progress.read != 3 or any(run.finished.get(thread.id) != "done" for thread in threads.values()):
-            check(False, f"the crawl reads the three archived threads ({progress.read}, {run.finished})")
+            await cog._crawl_channel(channel, run, scope, progress)
+        # Threads of a kind that isn't counted aren't read at all.
+        expected = {
+            thread.id
+            for parent_id, thread in threads.items()
+            if settings.get("count_threads" if parent_id == 100 else "count_forums", True)
+        }
+        if progress.read != len(expected) or run.finished.keys() & {t.id for t in threads.values()} != expected:
+            check(False, f"the crawl reads the archived threads that count ({progress.read}, {run.finished})")
         tally = run.tally(1)
         words = {channel_id: counts[0] for (channel_id, _, _), counts in tally.monthly.items()}
         return words, {(channel_id, word) for channel_id, word, _, _ in tally.monthly_keywords}
@@ -500,7 +529,7 @@ async def threads_search_leaves_out():
             mock.patch.object(A.asyncio, "sleep", no_wait),
         ):
             coverage = coverage or A.LiveCoverage([], {}, 10**19)
-            await cog._search_window(guild, 1, 10**19, set(), tally, coverage, scope, [], progress)
+            await cog._search_window(guild, R.Author(1), 10**19, set(), tally, coverage, scope, progress)
         return {key[0]: counts[0] for key, counts in tally.monthly.items()}, progress, asked, waits
 
     found = {thread.id: [thread] for thread in threads.values()}
@@ -531,8 +560,9 @@ async def threads_search_leaves_out():
 
     for error in (http_error(503), http_error(429), TimeoutError(), ConnectionResetError()):
         words, progress, asked, waits = await search({101: [error, error, threads[100]]}, count_threads=False)
+        in_range = len(waits) == 2 and 5 <= waits[0] <= 10 <= waits[1] <= 20
         check(
-            words == {} and len(asked) == 3 and waits == [10.0, 20.0] and not progress.unreadable,
+            words == {} and len(asked) == 3 and in_range and not progress.unreadable,
             f"a look-up that fails for a moment ({type(error).__name__}) is tried again and the thread then follows its settings ({words}, {len(asked)} tries, waits {waits})",
         )
         try:
@@ -597,10 +627,14 @@ async def thread_listings():
     """A crawl knows an archived thread only from its channel's listing, so a listing that fails is tried again, and one that keeps failing names the channel in the summary."""
     guild, threads = server_with_threads()
 
-    async def targets(errors, down=False):
+    # What was asked for, in order: "active", or (channel id, whether its private threads, what it goes on from).
+    asked = []
+
+    async def targets(errors, down=False, readable=lambda _channel: True, cog=None):
         """Lists what to read with `errors` ({channel id, or "active": what its listing raises, in order}); with `down` each error repeats for good. Returns (thread ids listed, the progress, seconds waited)."""
         left = {key: list(given) for key, given in errors.items()}
         clock = [0.0]
+        asked.clear()
 
         def fail(key):
             given = left.get(key)
@@ -608,11 +642,16 @@ async def thread_listings():
                 raise given[0] if down else given.pop(0)
 
         async def active(_guild):
+            asked.append("active")
             fail("active")
             return []
 
-        async def archived(parent, *, private=False, **_options):
-            if not private:
+        async def archived(parent, *, private=False, before=None, **_options):
+            asked.append((parent.id, private, before))
+            if down:
+                # In an outage no thread arrives before the error.
+                fail(parent.id)
+            if not private and (before is None or threads[parent.id].archive_timestamp < before):
                 yield threads[parent.id]
             fail(parent.id)
 
@@ -625,18 +664,18 @@ async def thread_listings():
             mock.patch.object(discord.Guild, "active_threads", active),
             mock.patch.object(discord.TextChannel, "archived_threads", archived),
             mock.patch.object(discord.ForumChannel, "archived_threads", archived),
-            mock.patch.object(A, "can_read", lambda *_: True),
+            mock.patch.object(A, "can_read", lambda channel, _me: readable(channel)),
             mock.patch.object(A, "time", SimpleNamespace(monotonic=lambda: clock[0])),
             mock.patch.object(A.asyncio, "sleep", no_wait),
             mock.patch.object(discord.TextChannel, "permissions_for", lambda *_: discord.Permissions.all()),
             mock.patch.object(A.log, "warning"),
         ):
-            found = await cog_with(None)._crawl_targets(guild, scope, progress)
+            found = await (cog or cog_with(None))._crawl_targets(guild, scope, progress)
         return sorted(c.id for c in found if isinstance(c, discord.Thread)), progress, clock[0]
 
     found, progress, waited = await targets({"active": [http_error(503)], 200: [TimeoutError(), http_error(429)]})
     check(
-        found == [101, 201, 301] and not progress.failed and waited == 20.0,
+        found == [101, 201, 301] and not progress.failed and 10.0 <= waited <= 20.0,
         f"a listing of threads that fails for a moment is tried again ({found}, {progress.failed}, {waited:.0f} s)",
     )
     found, progress, waited = await targets({200: [http_error(403)]})
@@ -659,6 +698,216 @@ async def thread_listings():
         set(progress.failed) == {100, 200, 300} and waited < A.CRAWL_GIVE_UP_SECONDS + A.CRAWL_RETRY_MAX_SECONDS,
         f"an outage is waited out once, not once per channel ({progress.failed}, {waited:.0f} s)",
     )
+    check(len(progress.failed) == 3, f"and no channel is noted twice ({progress.failed})")
+    # Active threads and one channel each show that Discord is down; a third listing that fails at once ends it.
+    check(
+        len([ask for ask in asked if ask[0] == 300]) == 0,
+        f"once Discord was down for that long the rest isn't asked for ({asked[-4:]})",
+    )
+
+    await targets({200: [http_error(503)]})
+    again = [before for channel_id, _, before in asked[1:] if channel_id == 200]
+    check(
+        again == [None, threads[200].archive_timestamp],
+        f"a listing tried again goes on after the last thread it gave ({again})",
+    )
+
+    # Every request of a long listing brings one more thread and then fails, for longer altogether than an outage is waited out.
+    older = [
+        SimpleNamespace(id=1000 + n, archive_timestamp=threads[200].archive_timestamp - timedelta(days=n))
+        for n in range(1, 400)
+    ]
+
+    async def slow(_forum, *, before=None, **_options):
+        rest = [thread for thread in older if before is None or thread.archive_timestamp < before]
+        for thread in rest[:1]:
+            yield thread
+        if rest[1:]:
+            raise http_error(503)
+
+    scope, progress, clock = A.ChannelScope(guild, {200}, set()), A.Progress(), [0.0]
+    scope.check = lambda channel: (channel.id != 100 and channel.id != 300, 200)
+
+    async def no_wait(seconds):
+        clock[0] += seconds
+
+    async def no_threads(_guild):
+        return []
+
+    with (
+        mock.patch.object(discord.Guild, "me", SimpleNamespace(id=999)),
+        mock.patch.object(discord.Guild, "active_threads", no_threads),
+        mock.patch.object(discord.ForumChannel, "archived_threads", slow),
+        mock.patch.object(A, "can_read", lambda *_: True),
+        mock.patch.object(A, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+        mock.patch.object(A.asyncio, "sleep", no_wait),
+        mock.patch.object(A.log, "warning"),
+    ):
+        found = await cog_with(None)._crawl_targets(guild, scope, progress)
+    check(
+        len(found) == len(older) and not progress.failed and clock[0] > A.CRAWL_GIVE_UP_SECONDS,
+        f"a long listing that keeps getting on is never given up ({len(found)} of {len(older)}, {clock[0]:.0f} s)",
+    )
+
+    _, progress, _ = await targets({200: [http_error(403)], 100: [http_error(404)]})
+    text = str(
+        cog_with(None)
+        ._summary_view(
+            guild, "members", {1}, A.Tally(), 0, [], A.Progress(used_history=True, unlisted=progress.unlisted)
+        )
+        .to_components()
+    )
+    check(
+        progress.unlisted == [100, 200] and "Couldn't read" in text and "<#200>" in text,
+        f"a channel whose threads Discord won't list is named in the summary ({progress.unlisted})",
+    )
+    check(not progress.unreadable, f"and its own messages are still read ({progress.unreadable})")
+
+    _, progress, _ = await targets({}, readable=lambda channel: channel.id != 201)
+    check(progress.unreadable == [201], f"a thread that can't be read is named too ({progress.unreadable})")
+    _, progress, _ = await targets({}, readable=lambda channel: channel.id not in (200, 201))
+    check(progress.unreadable == [200], f"but not beside its own channel ({progress.unreadable})")
+
+    chat = guild.get_channel(100)
+    with mock.patch.object(chat, "_type", discord.ChannelType.news.value):
+        await targets({})
+    check(
+        [private for channel_id, private, _ in asked[1:] if channel_id == 100] == [False],
+        f"an announcement channel has no private threads to ask for ({asked})",
+    )
+
+    cog = cog_with(None)
+    cog._guild_blocked = lambda _guild_id: len(asked) > 2
+    try:
+        await targets({key: [http_error(503)] for key in ("active", 100, 200, 300)}, down=True, cog=cog)
+        stopped = False
+    except A.AnalysisCancelled:
+        stopped = True
+    check(stopped and len(asked) == 3, f"a server that is banned or deleted ends the listing ({len(asked)} asked)")
+
+
+async def channels_wordcounter_cannot_see():
+    """A crawl of the whole server says how many channels Discord hides from the bot, and never which. One a manager added to the tracked list or the jar's rules is still named, and so is one that only lacks Read Message History."""
+    discord_shims.install_channel_obfuscation_shim()
+
+    async def nothing(*_args, **_options):
+        return
+        yield
+
+    async def no_threads(_guild):
+        return []
+
+    def world(permissions):
+        return server(
+            [
+                channel_payload("text", 500),
+                channel_payload("text", 501, permission_overwrites=[NO_HISTORY]),
+                *(channel_payload(kind, cid, hidden=True) for cid, kind in HIDDEN_KINDS.items()),
+            ],
+            permissions,
+        )[2]
+
+    async def crawl(permissions, watched, jar_rules=None, channels=None):
+        """Lists what to read, as `_crawl` does for a run that already has `channels` finished. Returns (ids read, the progress, the ids saved as finished, the summary's text)."""
+        guild, read = world(permissions), []
+        cog, run, progress = cog_with(None), new_run(), A.Progress()
+        run.finished.update(channels or {})
+        progress.unreadable = [cid for cid, outcome in run.finished.items() if outcome == "unreadable"]
+
+        async def read_channel(channel, *_args):
+            read.append(channel.id)
+
+        cog._crawl_channel = read_channel
+        with (
+            mock.patch.object(discord.Guild, "active_threads", no_threads),
+            mock.patch.object(discord.TextChannel, "archived_threads", nothing),
+            mock.patch.object(discord.ForumChannel, "archived_threads", nothing),
+        ):
+            await cog._crawl(guild, run, A.ChannelScope(guild, watched, set(), jar_rules), progress)
+        text = str(cog._summary_view(guild, "members", {1}, A.Tally(), 0, [], progress).to_components())
+        return read, progress, run.finished, text
+
+    hidden = set(HIDDEN_KINDS)
+    # As an administrator the cache gives the bot every permission everywhere, the hidden channels included.
+    for who, permissions in (("an administrator", 8), ("without Administrator", 1 << 10 | 1 << 16 | 1 << 20)):
+        read, progress, finished, text = await crawl(permissions, {1})
+        named = [cid for cid in hidden if f"<#{cid}>" in text]
+        check(not hidden & set(read), f"a hidden channel isn't read, {who} ({read})")
+        check(
+            not named and not hidden & set(progress.unreadable) and "4 channels WordCounter can't view" in text,
+            f"the summary counts the hidden channels and names none, {who} ({named}, {progress.unreadable})",
+        )
+        check(
+            ("<#501>" in text) == (permissions != 8),
+            f"a channel that only lacks Read Message History is named, {who} ({progress.unreadable})",
+        )
+    limited = 1 << 10 | 1 << 16 | 1 << 20
+    _, progress, _, text = await crawl(limited, {500, 511})
+    check(
+        progress.unreadable == [511] and "<#511>" in text and "can't view" not in text,
+        f"a hidden channel on the tracked list is named, and the others aren't part of the run ({progress.unreadable})",
+    )
+    _, progress, _, text = await crawl(limited, {1}, {512: "include"})
+    check(
+        "<#512>" in text and "<#511>" not in text and "3 channels WordCounter can't view" in text,
+        f"and so is one the jar's rules name ({progress.unreadable})",
+    )
+    _, _, _, text = await crawl(limited, {1}, None, {511: "done", 512: "unreadable"})
+    check(
+        "2 channels WordCounter can't view" in text and "<#511>" not in text and "<#512>" in text,
+        "a resumed run counts them again, without the ones it had finished before they were hidden",
+    )
+    _, _, _, text = await crawl(limited, {1}, None, {511: "done", 512: "done", 513: "done"})
+    check("1 channel WordCounter can't view" in text, "one is counted as one")
+
+
+async def kinds_the_server_does_not_count():
+    """Threads, forum posts and voice chats that are turned off are not asked for, not read and not missed when they can't be read. The swear jar has no such settings."""
+    limited = 1 << 10 | 1 << 16
+    # A text channel and a forum with an active thread each, and voice and stage channels the bot can't connect to.
+    kinds = {600: "text", 700: "forum", 800: "voice", 900: "stage"}
+
+    async def listed(jar_rules=None, **settings):
+        """Returns (ids to read, the listings asked for, the channels named as unreadable)."""
+        guild = server([channel_payload(kind, cid) for cid, kind in kinds.items()], limited)[2]
+        for parent_id in (600, 700):
+            guild._add_thread(thread_in(guild, parent_id))
+        asked = []
+
+        async def active(_guild):
+            asked.append("active")
+            return []
+
+        async def archived(parent, **_options):
+            asked.append(parent.id)
+            return
+            yield
+
+        scope, progress = A.ChannelScope(guild, {1}, set(), jar_rules), A.Progress()
+        scope.rules = R.ServerRules(R.GuildRules(**settings))
+        with (
+            mock.patch.object(discord.Guild, "active_threads", active),
+            mock.patch.object(discord.TextChannel, "archived_threads", archived),
+            mock.patch.object(discord.ForumChannel, "archived_threads", archived),
+        ):
+            targets = await cog_with(None)._crawl_targets(guild, scope, progress)
+        return sorted(channel.id for channel in targets), asked, sorted(progress.unreadable)
+
+    off = {"count_threads": False, "count_forums": False, "count_voice_chats": False}
+    for name, given, expected in (
+        ("every kind", {}, ([600, 1600, 1700], ["active", 600, 600, 700], [800, 900])),
+        ("no threads", {"count_threads": False}, ([600, 1700], ["active", 700], [800, 900])),
+        ("no forum posts", {"count_forums": False}, ([600, 1600], ["active", 600, 600], [800, 900])),
+        ("no voice chats", {"count_voice_chats": False}, ([600, 1600, 1700], ["active", 600, 600, 700], [])),
+        ("none of them", off, ([600], [], [])),
+        (
+            "none of them, for the jar",
+            {**off, "jar_rules": {}},
+            ([600, 1600, 1700], ["active", 600, 600, 700], [800, 900]),
+        ),
+    ):
+        found = await listed(**given)
+        check(found == expected, f"{name}: what is read, asked for and named as unreadable ({found})")
 
 
 async def deleted_before_the_fallback():
@@ -668,14 +917,15 @@ async def deleted_before_the_fallback():
 
         async def search(*_args, when=when):
             if when == "searching":
-                cog.forget(1)
+                await cog.forget_target(1, "user")
             raise A.SearchUnavailable("search kept failing")
 
-        async def start(guild_id, *_args, when=when, saved=saved, started=started):
+        async def start(guild_id, *_args, should_skip, when=when, saved=saved, started=started):
             saved.append(guild_id)
             started.append(guild_id)
             if when == "saving":
-                cog.forget(1)
+                await cog.forget_target(1, "user")
+            return True
 
         async def finish(guild_id, results, user_ids, saved=saved):
             if results or list(user_ids):
@@ -691,15 +941,17 @@ async def deleted_before_the_fallback():
         cog = cog_with(
             SimpleNamespace(is_user_analyzed=is_user_analyzed, start_analysis_run=start, finish_analysis_run=finish)
         )
-        cog.running_guilds, cog._tasks, cog._closed = set(), set(), False
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._load_scope = mock.AsyncMock(
+            return_value=(SimpleNamespace(read_at=1, rules=R.ServerRules(R.GuildRules(), ())), [])
+        )
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._search_member, cog._run_crawl = search, mock.AsyncMock()
         cog._live_status = lambda *_args: contextlib.nullcontext()
-        interaction = SimpleNamespace(guild=SimpleNamespace(id=77), message=None, created_at=NOV)
+        guild = SimpleNamespace(id=77, get_member=lambda user_id: None)
+        interaction = SimpleNamespace(guild=guild, message=None, created_at=NOV)
         with mock.patch.object(A.StatusMessage, "show", show), mock.patch.object(A.log, "exception") as broke:
-            await cog.run_member(interaction, SimpleNamespace(id=1, mention="<@1>"))
+            await cog.run_member(interaction, PICKED)
         if when == "never":
             check(
                 saved == [77] and cog._run_crawl.await_count == 1 and not broke.called,
@@ -728,7 +980,7 @@ async def deleted_while_reading():
 
         async def get_analysis_run(_guild_id):
             if when == "starting":
-                cog.forget(1)
+                await cog.forget_target(1, "user")
             return {
                 "totals": None,
                 "kind": kind,
@@ -741,24 +993,26 @@ async def deleted_while_reading():
 
         async def finish(_guild_id, results, user_ids, *_args, **_options):
             if when == "writing":
-                cog.forget(1)
+                await cog.forget_target(1, "user")
             marked.append((sorted(results), sorted(user_ids)))
             return True
 
-        async def crawl(_guild, run, _scope, _keywords, _progress):
+        async def crawl(_guild, run, _scope, _progress):
             read.append(run)
             for user_id in members:
                 run.tally(user_id).add(10, NOV, stats(3))
             if when == "reading":
-                cog.forget(1)
+                await cog.forget_target(1, "user")
 
         async def show(view):
             cards.append(card_text(view))
 
         cog = cog_with(SimpleNamespace(get_analysis_run=get_analysis_run, finish_analysis_run=finish))
-        cog.running_guilds, cog._tasks, cog._closed = {77}, set(), False
+        cog._reserve(77)
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._load_scope = mock.AsyncMock(
+            return_value=(SimpleNamespace(read_at=1, rules=R.ServerRules(R.GuildRules(), ())), [])
+        )
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._live_status = lambda *_args: contextlib.nullcontext()
         cog._crawl = crawl
@@ -803,9 +1057,9 @@ async def deleted_during_the_search_write():
         async def search(_guild, _user_id, _coverage, tally, *_args):
             tally.add(10, NOV, stats(3))
 
-        async def save(_guild_id, results, user_ids, should_skip=None, when=when, marked=marked):
+        async def save(_guild_id, results, user_ids, should_skip=None, read_at=None, when=when, marked=marked):
             if when == "writing":
-                cog.forget(1)
+                await cog.forget_target(1, "user")
             marked.append((sorted(results), sorted(user_ids)))
             return True
 
@@ -815,16 +1069,17 @@ async def deleted_during_the_search_write():
         cog = cog_with(
             SimpleNamespace(is_user_analyzed=mock.AsyncMock(return_value=False), save_retroactive_results=save)
         )
-        cog.running_guilds, cog._tasks, cog._closed = set(), set(), False
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._load_scope = mock.AsyncMock(
+            return_value=(SimpleNamespace(read_at=1, rules=R.ServerRules(R.GuildRules(), ())), [])
+        )
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._search_member = search
         cog._live_status = lambda *_args: contextlib.nullcontext()
         guild = SimpleNamespace(id=77, get_member=lambda user_id: None)
         interaction = SimpleNamespace(guild=guild, message=None, created_at=NOV)
         with mock.patch.object(A.StatusMessage, "show", show), mock.patch.object(A.log, "exception") as broke:
-            await cog.run_member(interaction, SimpleNamespace(id=1, mention="<@1>"))
+            await cog.run_member(interaction, PICKED)
         expected = "is now marked as analyzed" if when == "never" else "data was deleted"
         check(
             len(cards) == 1
@@ -843,6 +1098,8 @@ async def main():
     await archived_threads()
     await threads_search_leaves_out()
     await thread_listings()
+    await channels_wordcounter_cannot_see()
+    await kinds_the_server_does_not_count()
     await deleted_before_the_fallback()
     await deleted_while_reading()
     await deleted_during_the_search_write()

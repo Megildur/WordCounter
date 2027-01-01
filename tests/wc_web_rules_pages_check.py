@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import types
+from dataclasses import replace
 from html import unescape
 from unittest import mock
 
@@ -21,11 +22,13 @@ from aiohttp.test_utils import TestClient, TestServer
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
+os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
-from web import auth, core  # noqa: E402
-from cogs.utils import mysql, swear_store  # noqa: E402
-from wc_sqlite_db import make_db, translate  # noqa: E402
+from cogs.utils import lookup  # noqa: E402
+from cogs.utils.rules import SETTINGS  # noqa: E402
+from web import auth, core, dashboard  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
 
 FAILS = []
 GID = 1
@@ -45,6 +48,8 @@ def member(uid: int, manage: bool, name: str):
     return types.SimpleNamespace(
         id=uid,
         name=name,
+        nick=None,
+        global_name=None,
         display_name=name.title(),
         bot=False,
         roles=[],
@@ -59,6 +64,12 @@ class Channel:
         self.id, self.name, self.type, self.position, self.category = cid, name, kind, position, category
         if children is not None:
             self.channels = children
+
+    def permissions_for(self, who):
+        return discord.Permissions(view_channel=True, send_messages=True)
+
+    async def send(self, *args, **kwargs):
+        raise AssertionError("the pages never post anything")
 
 
 class Role:
@@ -81,6 +92,9 @@ class Guild:
         self.roles = [Role(GID, "@everyone", 0, default=True), Role(301, "Bots", 1), Role(302, "Mods", 2)]
         self._members = {42: member(42, True, "boss"), 43: member(43, False, "pleb"), 44: member(44, False, "spammer")}
         self.members = list(self._members.values())
+        self.me = member(123456, False, "wordcounter")
+        for item in (*self.channels, *self.members):
+            item.guild = self
 
     def get_member(self, uid):
         return self._members.get(uid)
@@ -88,11 +102,10 @@ class Guild:
     async def fetch_member(self, uid):
         raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
 
-    def get_member_named(self, name):
-        return next((m for m in self.members if m.name == name), None)
-
     def get_channel(self, cid):
         return next((c for c in self.channels if c.id == cid), None)
+
+    get_channel_or_thread = get_channel
 
     def get_role(self, rid):
         return next((r for r in self.roles if r.id == rid), None)
@@ -104,14 +117,11 @@ class Guild:
 def calm():
     core.USER_WRITE_LIMIT.hits.clear()
     core.GUILD_WRITE_LIMIT.hits.clear()
+    dashboard.REQUESTS.hits.clear()
 
 
 async def main() -> None:
     db, conn = make_db()
-    # The swear jar's tables too, which a member's page reads.
-    for statement in swear_store.JAR_SCHEMA:
-        plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(mysql.TABLE_OPTIONS, ""))
-        conn.execute(translate(plain))
     sessions = {}
     db.web_session_user = mock.AsyncMock(side_effect=lambda th: sessions.get(th))
     db.web_servers = lambda uid: []
@@ -208,26 +218,33 @@ async def main() -> None:
             source.index("await swap(reply.location)") < source.index("setBusy(form, false)"),
             "the script keeps the form busy until the in-place swap finishes",
         )
-        switch_back = source[
-            source.index("function syncPeopleSwitch") : source.index('document.addEventListener("change"')
-        ]
+        expired = source.find("if (reply.csrf) {")
         check(
-            "box.checked = box.defaultChecked" in switch_back
-            and source.count("delete part.dataset.peopleSwitched") == 2,
-            "a keyword's People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch",
+            0
+            <= expired
+            < source.find(
+                """for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = reply.csrf;"""
+            )
+            < source.find("else if (reply.navigate && reply.location)"),
+            "a form refused for its old token gets the new one in place, before the script would leave the page",
+        )
+        switch_back = source[source.index("function syncSwitch") : source.index('document.addEventListener("change"')]
+        check(
+            "box.checked = box.defaultChecked" in switch_back and source.count("forgetSwitch(part)") == 3,
+            "a keyword's Channels or People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch",
         )
         check(
-            'name="people_fresh"' in switch_back and "marker.remove()" in source,
+            'name="${fresh}" value="1" data-added' in switch_back
+            and 'querySelector("[data-added]")?.remove()' in switch_back,
             "a switch tells the server its ticks were made after it, and going back or Discard takes that away",
         )
-        submit = source[
-            source.index('document.addEventListener("submit"') : source.index('document.addEventListener("input"')
-        ]
+        swap = source[source.index("async function swap(") : source.index("async function saveAll(")]
         check(
-            "dirtyForms().some((other) => other !== form)" in submit
-            and "askFirst(" in submit
-            and "if (form === except) continue;" in source,
-            "sending one form while another has unsaved changes asks first, since the save redraws the page",
+            0
+            < swap.find("const waiting = dirtyForms();")
+            < swap.find("here.replaceChildren(")
+            < swap.find("carryOver(form, now);"),
+            "sending one form keeps what is unsaved in another: the save redraws the page, and the changes are made again in it",
         )
 
         # Manage Server and the CSRF token.
@@ -251,6 +268,31 @@ async def main() -> None:
             body["ok"] is False and "expired" in body["message"] and (await rules()).settings.track_words,
             "no CSRF token, no change, and the script is told why",
         )
+        # A channel form sent from a page drawn in the other mode changes no list, and says so.
+        for page_list, change, add in (
+            ("ignored", db.switch_to_specific_mode, db.add_watched_channels),
+            ("tracked", db.enable_whole_server, db.add_ignored_channels),
+        ):
+            await db.disable_server_tracking(GID)
+            await change(GID)
+            await add(GID, [101])
+            lists = await db.get_guild_tracking_config(GID)
+            # The channel to remove is on the other list by now, so a form that is taken for that one would change it.
+            for action, channel in (("add_channels", "102"), ("remove_channel", "101")):
+                answer = await post(
+                    "/dashboard/1/settings", {"action": action, "list": page_list, "channel": channel}, as_json=False
+                )
+                there, now = answer.headers.get("Location", ""), await db.get_guild_tracking_config(GID)
+                check(
+                    "msg=mode_changed" in there and now == lists,
+                    f"{action} on the {page_list} list, after the mode was changed, saves nothing and says so ({there}: {now})",
+                )
+        shown_list = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        check(
+            shown_list.count('name="list" value="ignored"') >= 2 and 'name="list" value="tracked"' not in shown_list,
+            "the page's channel forms say which list they show",
+        )
+        await db.disable_server_tracking(GID)
         header_token = await client.post(
             "/dashboard/1/rules/counted",
             data=[(n, "1") for n in bools("counted")] + [("min_word_length", "1")],
@@ -388,8 +430,36 @@ async def main() -> None:
             body["ok"] and body["location"] == "/dashboard/1/keywords?keyword=bruh#rule",
             f"adding keywords opens the first one's rule ({body['location']})",
         )
+        plain = await post("/dashboard/1/keywords", {"action": "add", "keywords": "gg & co"}, as_json=False)
+        check(
+            plain.status == 302
+            and plain.headers["Location"] == "/dashboard/1/keywords?keyword=gg%20%26%20co&msg=keywords_added",
+            f"without the script the page opens at its top, where the message is, not at the rule below it ({plain.headers.get('Location')})",
+        )
+        await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg & co"})
         again = await post("/dashboard/1/keywords", {"action": "add", "keywords": "BRUH"})
-        check((await again.json())["ok"] is False, "a keyword already tracked in any case isn't added twice")
+        body = await again.json()
+        check(
+            body["ok"] is False and "already" in body["message"],
+            f"a keyword already tracked in any case isn't added twice ({body['message']})",
+        )
+        too_long = await (
+            await post("/dashboard/1/keywords", {"action": "add", "keywords": "bruh, " + "x" * 256})
+        ).json()
+        check(
+            too_long["ok"] is False and "255 characters" in too_long["message"],
+            f"one that is too long isn't called already tracked ({too_long['message']})",
+        )
+        with mock.patch("cogs.utils.database.KEYWORDS_PER_SERVER", len(await db.get_keywords(1)) + 1):
+            some = await (await post("/dashboard/1/keywords", {"action": "add", "keywords": "fits, doesn't"})).json()
+            full = await (await post("/dashboard/1/keywords", {"action": "add", "keywords": "doesn't"})).json()
+        check(
+            some["ok"] and "without" in some["message"] and not full["ok"] and "500 keywords" in full["message"],
+            f"a list with no room says so ({some['message']}, {full['message']})",
+        )
+        await post("/dashboard/1/keywords", {"action": "remove", "keyword": "fits"})
+        page = await (await client.get("/dashboard/1/keywords", headers=boss_h)).text()
+        check("A server can have up to 500." in page, "the form says how many keywords there is room for")
         page = await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text()
         check(
             'id="rule"' in page and 'value="word" checked' in page and "data-show-when" in page,
@@ -411,9 +481,9 @@ async def main() -> None:
         body = await nothing.json()
         check(
             nothing.status == 422
-            and "at least one channel" in body["message"]
+            and "at least one channel" in body["errors"].get("channel", "")
             and (await rules()).keyword("bruh").channel_mode == "server",
-            "Only with no channels is refused and nothing changes",
+            "Only with no channels is refused next to the list and nothing changes",
         )
         bad_step = await post("/dashboard/1/keywords", {**base, "alert_step": "0"})
         check("alert_step" in (await bad_step.json())["errors"], "a milestone of 0 is refused by its field")
@@ -456,7 +526,7 @@ async def main() -> None:
         )
         page = await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text()
         check(
-            'data-saved-people-mode="ignore"' in page and "data-people-cleared" in page,
+            'data-switch="people_mode" data-saved="ignore"' in page and "data-cleared hidden" in page,
             "the keyword editor marks the saved people mode and its clear notice",
         )
         carry = await post(
@@ -528,18 +598,118 @@ async def main() -> None:
             (await cleared.json())["ok"] and bruh.people_mode == "everyone" and not bruh.users and not bruh.roles,
             "switching ignore to everyone clears the member list even if the hidden checkbox stayed ticked",
         )
+
+        # A page left open while someone else changes the same rule or settings: only what was changed on it is saved.
+        def opened_with(html: str) -> dict:
+            found = re.search(r'name="seen" value="([^"]*)"', html)
+            return {"seen": unescape(found.group(1))} if found else {}
+
+        async def keyword_page_now() -> dict:
+            return opened_with(await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text())
+
+        plain_rule = {**base, "channel_mode": "server", "alert_mode": "off", "alert_step": "100"}
+        await post("/dashboard/1/keywords", plain_rule)
+        seen = await keyword_page_now()
+        opened = (await rules()).keyword("bruh")
+        await db.save_keyword_rule(GID, replace(opened, alert_step=7, match_mode="contains"), base=opened)
+        late = await post("/dashboard/1/keywords", {**plain_rule, **seen, "alert_reaction": "🎉"})
+        bruh = (await rules()).keyword("bruh")
+        check(
+            (await late.json())["ok"]
+            and (bruh.alert_reaction, bruh.alert_step, bruh.match_mode) == ("🎉", 7, "contains"),
+            f"a rule saved from a page opened earlier keeps what was changed meanwhile ({bruh.alert_reaction}, {bruh.alert_step}, {bruh.match_mode})",
+        )
+        for typed, status, kept in (("❤", 200, "❤️"), ("not an emoji", 422, "❤️"), ("🎉" * 40, 422, "❤️")):
+            sent = await post("/dashboard/1/keywords", {**plain_rule, "alert_reaction": typed})
+            found = (await rules()).keyword("bruh").alert_reaction
+            check(
+                (sent.status, found) == (status, kept),
+                f"the reaction {typed[:12]!r} sent from the page: {sent.status}, {found!r} is kept",
+            )
+        await post("/dashboard/1/keywords", {**plain_rule, "people_mode": "ignore", "add_users": "pleb"})
+        seen = await keyword_page_now()
+        await db.save_keyword_rule(GID, replace(opened, people_mode="everyone"))
+        await db.save_keyword_rule(GID, replace(opened, people_mode="only", users=frozenset({42})))
+        adds = {**plain_rule, **seen, "people_mode": "ignore", "user": "43", "add_users": "spammer"}
+        clash = await post("/dashboard/1/keywords", adds)
+        bruh = (await rules()).keyword("bruh")
+        check(
+            clash.status == 422
+            and "somewhere else" in (await clash.json())["message"]
+            and (bruh.people_mode, bruh.users) == ("only", {42}),
+            f"a list picked under a mode someone else has changed is refused ({clash.status}, {bruh.people_mode}, {set(bruh.users)})",
+        )
+        again = await post("/dashboard/1/keywords", adds, as_json=False)
+        check(
+            again.status == 400 and opened_with(await again.text()) == seen,
+            "and the page that comes back without the script still knows what it was opened with",
+        )
+        broken = {**plain_rule, "alert_step": "9"}
+        for text in ("", "nonsense", "[]", '{"users": ["x"]}', '{"alert_step": true}', '{"nope": 1}', "[" * 9000):
+            answer = await post("/dashboard/1/keywords", {**broken, "seen": text})
+            check(
+                answer.status == 200 and (await rules()).keyword("bruh").alert_step == 9,
+                f"a page that sends no usable record of how it was opened saves what it shows ({text[:20]!r}, {answer.status})",
+            )
+            await db.save_keyword_rule(GID, replace((await rules()).keyword("bruh"), alert_step=100))
+
+        async def form_of(path: str) -> list:
+            """The settings page as a browser would send it back unchanged."""
+            html = await (await client.get(path, headers=boss_h)).text()
+            settings = (await rules()).settings
+            names = [s for s in SETTINGS if f'name="{s.name}"' in html]
+            sent = [(s.name, "1") for s in names if s.kind == "bool" and getattr(settings, s.name)]
+            sent += [(s.name, str(getattr(settings, s.name))) for s in names if s.kind != "bool"]
+            return sent + list(opened_with(html).items())
+
+        await db.save_settings(GID, {"count_bots": False}, ignored_users=[43], ignored_roles=[])
+        sent = await form_of("/dashboard/1/rules/who")
+        await db.save_settings(GID, {"count_bots": True}, ignored_users=[43, 44])
+        late = await post(
+            "/dashboard/1/rules/who", [*sent, ("ignored_user", "43"), ("ignored_role", "301"), ("add_users", "boss")]
+        )
+        settings = (await rules()).settings
+        check(
+            (await late.json())["ok"]
+            and settings.count_bots
+            and settings.ignored_users == {42, 43, 44}
+            and settings.ignored_roles == {301},
+            f"a settings page saves only what was changed on it, over what is saved now ({settings.count_bots}, {sorted(settings.ignored_users)}, {sorted(settings.ignored_roles)})",
+        )
+        await db.save_settings(GID, {"count_bots": False}, ignored_users=[], ignored_roles=[])
+
+        # @everyone has the server's own ID and is on every member.
+        page = await (await client.get("/dashboard/1/rules/who", headers=boss_h)).text()
+        everyone = await post("/dashboard/1/rules/who", [*sent, ("ignored_role", str(GID))])
+        check(
+            "@everyone" not in page
+            and "@everyone" in (await everyone.json())["errors"].get("ignored_role", "")
+            and not (await rules()).settings.ignored_roles,
+            f"@everyone isn't offered as an ignored role, and a form that names it is refused ({await everyone.json()})",
+        )
+        await db._write(
+            [("INSERT INTO count_ignored_roles (guild_id, role_id) VALUES (?, ?)", [(GID, GID)])], kept_guild=GID
+        )
+        page = await (await client.get("/dashboard/1/rules/who", headers=boss_h)).text()
+        check(
+            f'name="ignored_role" value="{GID}" checked' in page and "@everyone" in page and "@@" not in page,
+            "one that an older version saved is shown, ticked",
+        )
+        await post("/dashboard/1/rules/who", await form_of("/dashboard/1/rules/who"))
+        check(not (await rules()).settings.ignored_roles, "and unticking it takes it off")
+
         gone = await post("/dashboard/1/keywords", {**base, "keyword": "nope"})
         check("isn't tracked" in (await gone.json())["message"], "a keyword removed meanwhile is reported")
-        removed = await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg"})
+        removed = await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg", "confirm": "yes"})
         check((await removed.json())["ok"] and (await rules()).keyword("gg") is None, "a keyword can be removed")
 
         # Quick setups.
         page = await (await client.get("/dashboard/1/presets", headers=boss_h)).text()
         check(
-            "What changes" in page and "Messages" in page and "1 keyword(s) will count every channel" in page,
+            "What changes" in page and "Messages" in page and "1 keyword(s) will be counted in every channel" in page,
             "a quick setup previews what it changes",
         )
-        applied = await post("/dashboard/1/presets", {"preset": "keywords_only"})
+        applied = await post("/dashboard/1/presets", {"preset": "keywords_only", "confirm": "yes"})
         current = await rules()
         check(
             (await applied.json())["ok"]
@@ -558,10 +728,27 @@ async def main() -> None:
             "the old keyword list form answers JSON",
         )
         check((await rules()).keyword("bruh").channel_mode == "everywhere", "and keeps the rule of a keyword it keeps")
+        listed = await post("/dashboard/1/settings", {"action": "keywords", "keywords": f"bruh, wow, {'x' * 256}"})
+        message = (await listed.json())["message"]
+        check("over 255 characters" in message, f"and says when it left out a keyword that is too long ({message})")
+        # Two people with the form open: what the second one changed is worked out from the list they were shown.
+        page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        opened = re.search(r'name="seen" value="([^"]*)"', page)
+        opened = unescape(opened[1]) if opened else ""
+        check(opened == "bruh, wow", f"the form carries the list it was opened with ({opened!r})")
+        await bot.db.add_keywords(1, ["theirs"])
+        await bot.db.remove_keywords(1, ["wow"])
+        merged = await post(
+            "/dashboard/1/settings", {"action": "keywords", "keywords": "bruh, wow, mine", "seen": opened}
+        )
+        now, message = await bot.db.get_keywords(1), (await merged.json())["message"]
+        check(now == ["bruh", "mine", "theirs"], f"somebody else's changes to the keyword list stay ({now})")
+        check("somebody else" in message, f"and the person is told ({message})")
+        await bot.db.replace_keywords(1, ["bruh", "wow"])
         unconfirmed = await post("/dashboard/1/settings", {"action": "reanalyze_all"})
         check((await unconfirmed.json())["ok"] is False, "a reset without its box ticked is refused in JSON")
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
-        check('id="resets"' in page and "Tracking mode" in page, "the tracking page and its resets are still there")
+        check("Tracking mode" in page and "Tracked keywords" in page, "the tracking page is still there")
 
         # The one-time update note: shown on the settings page while the server has it, hidden by a manager for /settings too.
         check("WordCounter has changed a lot" not in page, "no update note for a server that doesn't have one")
@@ -572,7 +759,7 @@ async def main() -> None:
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
         check(
             "WordCounter has changed a lot" in page
-            and 'href="#resets"' in page
+            and page.count('href="/dashboard/1/resets"') == 2
             and "/analyze_chat whole_server" in page,
             "the update note shows, pointing to the re-analysis",
         )
@@ -631,43 +818,48 @@ async def main() -> None:
         )
         page = await (await client.get("/dashboard/1/count?what=kw:bruh&scope=global", headers=boss_h)).text()
         check(
-            "Fewer than 5 servers that share their numbers count this keyword" in page,
+            "Fewer than 5 servers that share their numbers have counted this keyword" in page,
             "a global keyword lookup keeps its five-server privacy floor",
+        )
+        for other in range(301, 308):
+            conn.execute(
+                "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, 'bruh', 180)", (other,)
+            )
+        lookup.forget_global()
+        page = await (await client.get("/dashboard/1/count?what=kw:bruh&scope=global", headers=boss_h)).text()
+        check(
+            '<span class="display">about 1,000</span> times' in page and "Rounded, because" in page,
+            "and with a few more it is shown rounded",
         )
         page = await (await client.get("/dashboard/1/count?member=ghost", headers=boss_h)).text()
         check("find that member" in page, "an unknown member is explained")
+        conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 987, 'bruh', 5)", (GID,))
+        for include_left in (True, False):
+            await db.save_settings(GID, {"include_left": include_left})
+            page = await client.get("/dashboard/1/count?what=kw:bruh&view=members&timeframe=all", headers=boss_h)
+            text = unescape(await page.text())
+            check(
+                (lookup.LEFT_UNRANKED in text) != include_left,
+                f"a ranking without the members who left says so, and only then ({include_left})",
+            )
 
         # A channel in the address that can't be used is named as gone, and never passes for "every channel" without a word.
         gone_line = "isn't in this server any more"
-        reset_form = re.compile(r'<section id="reset-(?:member|channel)".*?</section>', re.DOTALL)
         for picked, what in (("987654321", "deleted"), ("general", "malformed"), ("200", "category")):
-            for path, name in (("members/43?channel=", "Every channel"), ("settings?reset_channel=", "Pick a channel")):
-                page = await client.get(f"/dashboard/1/{path}{picked}", headers=boss_h)
-                form = unescape(reset_form.search(await page.text()).group(0))
-                check(
-                    page.status == 200 and gone_line in form and name in form and 'name="channel"' not in form,
-                    f"{path}: a {what} channel is said to be gone beside the form it was picked for, which is back at “{name}” ({page.status})",
-                )
             page = await client.get(f"/dashboard/1/leaderboard?channel={picked}", headers=boss_h)
             text = await page.text()
             check(
                 page.status == 200 and gone_line in text and " in the whole server</h2>" in text,
                 f"the leaderboard of a {what} channel says it shows the whole server instead ({page.status})",
             )
-        page = await (await client.get("/dashboard/1/members/43?channel=987654321", headers=boss_h)).text()
-        check("Pleb" in page and "Manage this member" in page, "the member's whole page is still there")
         for picked in ("987654321", "general"):
             page = await (await client.get(f"/dashboard/1/count?channel={picked}", headers=boss_h)).text()
             check(
                 "nothing was looked up" in page and "count-result" not in page,
                 f"the count lookup in a channel that is gone ({picked}) says so and shows no whole-server number",
             )
+        calm()
         for path in (
-            "members/43",
-            "members/43?channel=",
-            "members/43?channel=101",
-            "settings",
-            "settings?reset_channel=101",
             "leaderboard",
             "leaderboard?channel=101",
             "count?channel=",

@@ -30,7 +30,7 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 import Server_log  # noqa: E402
 from cogs import help as help_cog  # noqa: E402
 from cogs import swear_jar  # noqa: E402
-from cogs.utils import cards, components, http, swear_filter  # noqa: E402
+from cogs.utils import cards, components, http, member_lookup, swear_filter  # noqa: E402
 from cogs.utils.database import WordCounterDatabase  # noqa: E402
 from web import core, dashboard  # noqa: E402
 
@@ -54,6 +54,7 @@ async def test_server_log_and_http() -> None:
             Server_log, "daily_log_handler", lambda _name: logging.FileHandler(log_path, encoding="utf-8")
         ):
             cog = Server_log.ServerJoinLogger(bot)
+            await cog.cog_load()
             try:
                 check(cog.logger.propagate is False, "ServerJoinLogger sets logger.propagate = False")
                 check(cog.listener is not None, "ServerJoinLogger creates QueueListener")
@@ -87,9 +88,17 @@ def test_cards_and_help_banners() -> None:
         s2 = cards.scaled("jar_saved_0.png")
     check(open_spy.call_count == 2, f"cards decode base/scaled PNGs once per asset (calls={open_spy.call_count})")
     b1.putpixel((0, 0), (1, 2, 3, 255))
-    check(b2.getpixel((0, 0)) != (1, 2, 3, 255) or True, "cards._base_image returns independent copies")
+    later = cards._base_image("stats.png")
+    check(
+        all(image.getpixel((0, 0)) != (1, 2, 3, 255) for image in (b2, later)),
+        "drawing on what cards._base_image returned changes neither an earlier copy nor the kept picture",
+    )
     s1.putpixel((0, 0), (9, 8, 7, 255))
-    check(s1 is not s2, "cards.scaled returns fresh copies")
+    later = cards.scaled("jar_saved_0.png")
+    check(
+        all(image.getpixel((0, 0)) != (9, 8, 7, 255) for image in (s2, later)),
+        "drawing on what cards.scaled returned changes neither an earlier copy nor the kept picture",
+    )
 
     help_cog._BANNER_BYTES.clear()
     help_cog.preload_banners()
@@ -104,6 +113,12 @@ def test_cards_and_help_banners() -> None:
     check(
         isinstance(f2.fp, io.BytesIO) and f2.filename == help_cog.AD_POSTER[1],
         "picture_file reuses cached poster bytes",
+    )
+    name, filename, _ = help_cog.HELP_BANNER
+    (shown,) = help_cog.gallery((name, filename, "x" * 2000)).items
+    check(
+        shown.media.url == f"attachment://{filename}" and len(shown.description) == 1024,
+        f"a banner's description is cut to what Discord takes ({len(shown.description)})",
     )
 
 
@@ -136,7 +151,7 @@ async def test_components_and_lru_caches() -> None:
         check(calls == 2, f"concurrent display_names deduplicates in-flight fetches (calls={calls})")
         check(r1 == {101: "User101", 102: "User102"} and r2 == r1, "concurrent callers both receive names")
         # Touch 101 so 102 is LRU, then add 103
-        check(components._cached_name(101) == "User101", "touching 101 keeps it MRU")
+        check(components.cached_name(101) == "User101", "touching 101 keeps it MRU")
         await components.display_names(client, guild, [103])
         check(
             list(components._fetched_names.keys()) == [101, 103],
@@ -192,10 +207,9 @@ async def test_web_sessions_dashboard_and_static() -> None:
     finally:
         web_sessions.KEPT_LIMIT = orig_kept
 
-    dashboard._asked.clear()
-    check(isinstance(dashboard._asked, OrderedDict), "dashboard._asked is an OrderedDict")
-    orig_asked = dashboard.ASKED_LIMIT
-    dashboard.ASKED_LIMIT = 2
+    member_lookup.forget()
+    orig_kept_members = member_lookup.KEPT_LIMIT
+    member_lookup.KEPT_LIMIT = 2
 
     class MissingGuild:
         id = 777
@@ -214,12 +228,12 @@ async def test_web_sessions_dashboard_and_static() -> None:
         await dashboard.find_member(mg, 1)  # touch (777, 1)
         await dashboard.find_member(mg, 3)  # evict (777, 2)
         check(
-            list(dashboard._asked.keys()) == [(777, 1), (777, 3)],
-            f"dashboard._asked uses LRU eviction ({list(dashboard._asked.keys())})",
+            list(member_lookup._kept) == [(777, 1), (777, 3)],
+            f"the kept member lookups drop the one used longest ago ({list(member_lookup._kept)})",
         )
     finally:
-        dashboard.ASKED_LIMIT = orig_asked
-        dashboard._asked.clear()
+        member_lookup.KEPT_LIMIT = orig_kept_members
+        member_lookup.forget()
 
     core.load_templates()
     check("css/style.css" in core._STATIC_FILES, "static manifest contains css/style.css")
@@ -239,14 +253,22 @@ async def test_web_sessions_dashboard_and_static() -> None:
 
 
 async def test_swear_filter_and_offload() -> None:
-    check(swear_filter.MAX_STAR_TOKENS == 40, "swear_filter exposes MAX_STAR_TOKENS == 40")
     matcher = swear_filter.SwearMatcher([swear_filter.Entry("fuck", "fuck", "anywhere", "fuck", 1)])
     tokens = [f"{chr(97 + (i % 26))}*ck{i}" for i in range(100)]
     unique_stars = " ".join(f"{'a' * (i % 5 + 1)}*{'b' * (i // 5 + 1)}" for i in range(80))
-    # All unique censored tokens beyond MAX_STAR_TOKENS get capped cleanly without exploding
     t0 = time.monotonic()
     _ = matcher.find(unique_stars + " f*ck " + " ".join(tokens))
     check(time.monotonic() - t0 < 0.5, "SwearMatcher.find stays fast on high-star-token input")
+    found = matcher.find(unique_stars + " f*ck")
+    check(found == [1], f"and finds the censored swear behind 80 others ({found})")
+    look_up = mock.MagicMock(return_value=None)
+    many = " ".join(f"a*{'b' * (i % 40)}{chr(97 + i // 40)}" for i in range(swear_filter.MAX_STAR_TOKENS + 300))
+    with mock.patch.object(swear_filter.SwearMatcher, "_star_tier", look_up):
+        matcher.find(many)
+    check(
+        look_up.call_count == swear_filter.MAX_STAR_TOKENS,
+        f"one message has at most {swear_filter.MAX_STAR_TOKENS} censored words looked up ({look_up.call_count})",
+    )
 
     short_res = await swear_jar._find_swears(matcher, "hello world")
     check(short_res == [], "_find_swears returns [] inline for short clean message")

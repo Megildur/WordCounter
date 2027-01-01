@@ -1,5 +1,6 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}Your stats, {{ guild.name }}, WordCounter{% endblock %}
 
 {% block server_content %}
 {% if not tracking %}
@@ -9,6 +10,7 @@
   </div>
 {% endif %}
 
+<h2 class="sr-only">Your stats</h2>
 {% if stats.empty %}
   <div class="empty">
     <p class="empty__title">Nothing counted for you here yet.</p>

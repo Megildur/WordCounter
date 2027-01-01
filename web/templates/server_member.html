@@ -1,11 +1,13 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}{{ person.name }}, {{ guild.name }}, WordCounter{% endblock %}
+{% block crumbs %} / <a class="link" href="/dashboard/{{ guild.id }}/members">Members</a> / <bdi>{{ person.name }}</bdi>{% endblock %}
 
 {% block server_content %}
 <div class="account">
-  {% if person.avatar_url %}<img src="{{ person.avatar_url }}" alt="" width="56" height="56">{% else %}<span class="server__initial" aria-hidden="true">{{ person.name[:1] or "?" }}</span>{% endif %}
+  {% if person.avatar_url %}{{ cdn_picture(person.avatar_url, 56, animated=True) }}{% else %}<span class="server__initial" aria-hidden="true">{{ person.name[:1] or "?" }}</span>{% endif %}
   <div class="account__who">
-    <h2 class="account__name">{{ person.name }}</h2>
+    <h2 class="account__name"><bdi>{{ person.name }}</bdi></h2>
     <p class="account__meta">ID <code>{{ person.id }}</code> &middot; {% if analyzed %}past messages counted{% else %}past messages not counted yet{% endif %}</p>
   </div>
   <a class="btn btn--sm btn--ghost" href="/dashboard/{{ guild.id }}/members">All members</a>
@@ -22,24 +24,18 @@
 {% if jar %}{{ ui.jar_panel(jar, person.name ~ "'s") }}{% endif %}
 
 <h2 class="subhead display section-gap">Manage this member</h2>
-{% if busy %}
-  <div class="alert alert--error" role="status">
-    <span class="alert__label">Busy</span>
-    <p>An analysis is running in this server. Resets come back once it finishes.</p>
-  </div>
-{% endif %}
+{% if analysis.refuses_counts %}{{ ui.analysis_notice(analysis) }}{% endif %}
 
 <section id="reset-member" class="panel panel--danger" aria-labelledby="reset-member-title">
   <h3 id="reset-member-title">Reset counts</h3>
   <p>Deletes this member's words, messages, attachments, emojis, keywords, voice time and monthly history. Pick a channel to reset only that channel. It can't be undone.</p>
-  {% if channel_gone %}{{ ui.gone_channel("This form is set to every channel instead, so pick another one to reset only that. The stats above are for the whole server either way.") }}{% endif %}
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reset_member">
-    {{ ui.dropdown("Channel", reset_menu, field="channel") }}
+    {{ ui.channel_select("reset-member-in", reset_groups, "Every channel") }}
     {{ ui.confirm("reset-member-confirm", "I understand this deletes their counts.") }}
     <div class="form-actions">
-      <button type="submit" class="btn btn--danger-solid" {% if busy %}disabled{% endif %}>Reset counts</button>
+      <button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Reset counts</button>
     </div>
   </form>
 </section>
@@ -52,20 +48,21 @@
     <input type="hidden" name="action" value="reanalyze_member">
     {{ ui.confirm("reanalyze-member-confirm", "I understand their counts are cleared until the analysis runs.") }}
     <div class="form-actions">
-      <button type="submit" class="btn btn--danger-solid" {% if busy %}disabled{% endif %}>Clear and allow re-analysis</button>
+      <button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Clear and allow re-analysis</button>
     </div>
   </form>
 </section>
-{% if jar %}
+{% if jar or in_jar %}
 <section class="panel panel--danger" aria-labelledby="reset-jar-title">
   <h3 id="reset-jar-title">Reset their swear jar</h3>
-  <p>Deletes this member's swear counts, fines, wallet and streak. Past swears aren't counted again.</p>
+  {% if not jar %}<p>The swear jar is off in this server, but what this member had in it was kept.</p>{% endif %}
+  <p>Deletes this member's swear counts, fines, wallet and streak, and takes the clean streak role from them. Past swears aren't counted again.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reset_jar">
     {{ ui.confirm("reset-jar-confirm", "I understand this resets their swear jar.") }}
     <div class="form-actions">
-      <button type="submit" class="btn btn--danger-solid" {% if running %}disabled{% endif %}>Reset their swear jar</button>
+      <button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_jar %}disabled{% endif %}>Reset their swear jar</button>
     </div>
   </form>
 </section>

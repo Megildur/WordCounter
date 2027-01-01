@@ -1,8 +1,10 @@
 """asyncmy's own Connection, Pool and cursors with only the wire faked, for offline tests of what depends on the driver.
 
-A `WireConnection` is a real `asyncmy.Connection` (so `type(conn) is Connection`, as the pool's fast paths check) whose `query`, `next_result`, `_execute_command` and `_read_ok_packet` are replaced on the instance: each query is split on ";\n" into statements, each statement gets a real `MySQLResult`, and the server status follows START TRANSACTION, BEGIN, COMMIT and ROLLBACK as the server would. Everything above that (Cursor.execute, executemany's folding, nextset, DictCursor, Pool.release, the recycle check) is asyncmy's code.
+A `WireConnection` is a real `asyncmy.Connection` (so `type(conn) is Connection`, as the pool's fast paths check) whose `query`, `next_result`, `_execute_command` and `_read_ok_packet` are replaced on the instance: each query is cut into statements at the semicolons outside its strings, each statement gets a real `MySQLResult`, and the server status follows START TRANSACTION, BEGIN, COMMIT and ROLLBACK as the server would. Everything above that (Cursor.execute, executemany's folding, nextset, DictCursor, Pool.release, the recycle check) is asyncmy's code.
 
 `answer(sql)` decides each statement's rows: return a list of tuples for a SELECT, an int for rows changed, or raise an asyncmy error. Not modelled: the packet reads (`_fill_buffer`), so read_timeout and a cancel mid-read are checked against the real server instead.
+
+Botzilla (tests/) and WordCounter (tests/helpers/) keep the same copy of this file, so a change goes to both.
 """
 
 import asyncio
@@ -13,6 +15,8 @@ from asyncmy import errors
 from asyncmy.connection import Connection, MySQLResult, _MySQLProtocol
 from asyncmy import pool as asyncmy_pool
 from asyncmy.pool import Pool
+
+from fake_mysql import split_statements
 
 IN_TRANS = 1
 AUTOCOMMIT = 2
@@ -53,12 +57,14 @@ class Wire:
     def __init__(self) -> None:
         self.trips: list[str] = []
         self.delay = 0.0
+        # What every ping and query on this connection raises, for one whose server has gone.
+        self.error: Exception | None = None
 
 
 def make_connection(
     answer: Callable[[str], Any] | None = None, columns=("v",), loop=None, read_timeout: float | None = None
 ) -> Connection:
-    """A connected asyncmy Connection, autocommit on, answering through `answer`; `conn.wire.trips` lists every round trip, and `conn.wire.delay` makes each answer that slow (past `read_timeout` it fails as asyncmy's does)."""
+    """A connected asyncmy Connection, autocommit on, answering through `answer`; `conn.wire.trips` lists every round trip, `conn.wire.delay` makes each answer that slow (past `read_timeout` it fails as asyncmy's does), and `conn.wire.error` is raised instead of an answer."""
     conn = Connection(host="127.0.0.1", user="test", password="", autocommit=True, read_timeout=read_timeout)
     conn._connected = True
     conn.server_status = AUTOCOMMIT
@@ -101,6 +107,8 @@ def make_connection(
         check_open()
         text = sql.decode() if isinstance(sql, (bytes, bytearray)) else sql
         wire.trips.append(text)
+        if wire.error is not None:
+            raise wire.error
         if wire.delay:
             limit = conn._read_timeout
             try:
@@ -113,7 +121,7 @@ def make_connection(
                 # What asyncmy's _fill_buffer does when no answer comes within read_timeout.
                 conn.close()
                 raise errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
-        statements = text.split(";\n")
+        statements = split_statements(text) or [text]
         pending.clear()
         first = result_for(statements[0])
         rest = statements[1:]
@@ -152,6 +160,8 @@ def make_connection(
         if not conn._connected:
             raise errors.Error("Already closed")
         wire.trips.append("PING")
+        if wire.error is not None:
+            raise wire.error
         if wire.delay:
             try:
                 await asyncio.sleep(wire.delay)
@@ -183,9 +193,15 @@ def make_pool(
     recycle: int = 170,
     opener: Callable[[], Connection] | None = None,
     maxsize: int | None = None,
+    minsize: int = 0,
 ) -> Pool:
-    """A real asyncmy Pool holding `connections` as its free ones. When it needs a new one it calls `opener` (a test makes a fresh `make_connection()` there); with none, opening fails as an unreachable server does."""
-    pool = Pool(minsize=0, maxsize=maxsize or max(1, len(connections)), pool_recycle=recycle, wire_opener=opener)
+    """A real asyncmy Pool holding `connections` as its free ones. When it needs a new one it calls `opener` (a test makes a fresh `make_connection()` there); with none, opening fails as an unreachable server does. Below `minsize` it opens connections before it hands one out, as the bot's pool does."""
+    pool = Pool(
+        minsize=minsize,
+        maxsize=maxsize or max(1, minsize, len(connections)),
+        pool_recycle=recycle,
+        wire_opener=opener,
+    )
     for conn in connections:
         pool._free.append(conn)
     return pool

@@ -1,6 +1,6 @@
 """Checks cogs/utils/resilience.py, the outage helpers WordCounter and Botzilla share by name.
 
-Which errors count as an outage (a lost connection, a timeout, a database that went away, a 5xx) and which are bugs or settings that must fail at once (a wrong token, a refused database login, a database TLS handshake that can't succeed, found under asyncmy's 2003 through __cause__ or __context__, SQL mistakes, disk errors), with real asyncmy handshakes against a loopback fake server (a wrong CA, a host name the certificate wasn't issued for and a server without TLS end the start, a connection cut mid-handshake is waited on); the waits between tries (doubling, capped, jittered, and cut short by the stop event); the tracker's three kinds of log line (one warning when an outage starts, a summary every five minutes, one line when it ends, and the end by itself after a quiet spell); the log filter (which tracebacks it keeps out of the log and which it lets through); `keep_running` on a real discord.py loop; and `start_with_retry` (a login retried while Discord can't be reached, a wrong token raised at once, a stop that ends the waiting).
+Which errors count as an outage (a lost connection, a timeout, a database that went away, a 5xx) and which are bugs or settings that must fail at once (a wrong token, a refused database login, a database TLS handshake that can't succeed, found under asyncmy's 2003 through __cause__ or __context__, SQL mistakes, disk errors), with real asyncmy handshakes against a loopback fake server (a wrong CA, a host name the certificate wasn't issued for and a server without TLS end the start, a connection cut mid-handshake is waited on); the waits between tries (doubling, capped, jittered, cut short by the stop event, and kept per server by `GuildBackoff`); the tracker's three kinds of log line (one warning when an outage starts, a summary every five minutes, one line when it ends, and the end by itself after a quiet spell); the log filter (which tracebacks it keeps out of the log and which it lets through); `keep_running` on a real discord.py loop; and `start_with_retry` (a login retried while Discord can't be reached, a wrong token raised at once, a stop that ends the waiting).
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_resilience_check.py
@@ -8,6 +8,7 @@ Run from the WordCounter repo root:
 
 import asyncio
 import errno
+import gc
 import logging
 import os
 import shutil
@@ -19,7 +20,9 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 
@@ -79,9 +82,16 @@ def classification():
         "MySQL 2013 (lost connection)": mysql_errors.OperationalError(2013, "Lost connection"),
         "MySQL 2006 (gone away)": mysql_errors.OperationalError(2006, "gone away"),
         "MySQL 1040 (too many connections)": mysql_errors.OperationalError(1040, "Too many connections"),
+        "MySQL 1203 (all the connections this user is allowed)": mysql_errors.OperationalError(1203, "User already"),
+        "MySQL 1077 (shutting down)": mysql_errors.OperationalError(1077, "Normal shutdown"),
+        "MySQL 1184 (a new connection was aborted)": mysql_errors.OperationalError(1184, "Aborted connection"),
         "asyncmy InterfaceError (not connected)": mysql_errors.InterfaceError(0, "Not connected"),
         "aiohttp ClientConnectorError": aiohttp.ClientConnectionError("down"),
         "aiohttp ServerDisconnectedError": aiohttp.ServerDisconnectedError(),
+        "aiohttp TLS handshake cut short": aiohttp.ClientConnectorSSLError(
+            aiohttp.client_reqrep.ConnectionKey("discord.com", 443, True, True, None, None, None),
+            ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+        ),
         "aiohttp 503": aiohttp.ClientResponseError(SimpleNamespace(real_url="x"), (), status=503),
         "ConnectionResetError": ConnectionResetError(errno.ECONNRESET, "reset"),
         "TimeoutError": TimeoutError(),
@@ -92,6 +102,7 @@ def classification():
         "Discord 503": http_error(503),
         "Discord 429": http_error(429),
         "gateway close 1006": closed(1006),
+        **{f"gateway close {code} (a reconnect fixes it)": closed(code) for code in (4000, 4007, 4008, 4009)},
         "GatewayNotFound": discord.GatewayNotFound(),
     }
     if R.DNSError is not None:
@@ -110,7 +121,7 @@ def classification():
         "aiohttp 404": aiohttp.ClientResponseError(SimpleNamespace(real_url="x"), (), status=404),
         "aiohttp InvalidURL": aiohttp.InvalidURL("not a url"),
         "gateway close 4004 (bad token)": closed(4004),
-        "gateway close 4014 (intents)": closed(4014),
+        **{f"gateway close {code} (sharding, version or intents)": closed(code) for code in range(4010, 4015)},
         "FileNotFoundError": FileNotFoundError(errno.ENOENT, "missing"),
         "PermissionError": PermissionError(errno.EACCES, "denied"),
         "SSL certificate that doesn't check out": ssl.SSLCertVerificationError(1, "certificate verify failed"),
@@ -119,6 +130,12 @@ def classification():
             ssl.SSLCertVerificationError(1, "certificate verify failed"),
         ),
         "aiohttp server fingerprint mismatch": aiohttp.ServerFingerprintMismatch(b"a", b"b", "discord.com", 443),
+        "aiohttp server that answers without TLS": aiohttp.ClientConnectorSSLError(
+            aiohttp.client_reqrep.ConnectionKey("discord.com", 443, True, True, None, None, None),
+            ssl.SSLError(1, "wrong version number"),
+        ),
+        "aiohttp address that isn't http": aiohttp.NonHttpUrlClientError("ftp://example.com"),
+        "aiohttp redirect to an address that can't be used": aiohttp.RedirectClientError("bad redirect"),
         "ValueError": ValueError("bug"),
         "KeyError": KeyError("bug"),
         "RuntimeError": RuntimeError("bug"),
@@ -141,14 +158,24 @@ def classification():
         and R.dependency_of(mysql_errors.InterfaceError(0, "x")) == "database",
         "a MySQL error belongs to the database",
     )
+    not_ready, over = R.DatabaseUnavailable("the database isn't ready yet"), R.DatabaseClosed("database is closed")
+    check(
+        [R.dependency_of(error) for error in (not_ready, over)] == ["database", "database"]
+        and R.is_transient_error(not_ready)
+        and not R.is_transient_error(over)
+        and isinstance(over, ConnectionError),
+        "so do a database that isn't ready yet, which is worth waiting for, and one closed as the bot stops, which isn't",
+    )
     check(
         R.dependency_of(aiohttp.ClientConnectionError()) == "network" and R.dependency_of(http_error(503)) == "network",
         "any other error belongs to the network",
     )
     check(
-        R.DISCORD_REST_ERRORS == (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError),
-        "DISCORD_REST_ERRORS is what a Discord REST call can raise, raw network errors included",
+        set(R.DISCORD_REST_ERRORS)
+        == {discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, TimeoutError},
+        "DISCORD_REST_ERRORS is what a Discord REST call can raise, raw network errors and a refused wait included",
     )
+    check(R.is_transient_error(discord.RateLimited(5.0)), "a rate limit discord.py wouldn't wait out passes too")
     check(
         R.FATAL_LOGIN_ERRORS == (discord.LoginFailure, discord.PrivilegedIntentsRequired),
         "FATAL_LOGIN_ERRORS is a wrong token and intents that aren't allowed",
@@ -455,6 +482,46 @@ async def waits():
     huge = R.Backoff(2.0, 2.0, 60.0, rand=lambda: 1.0)
     huge.tries = 10_000
     check(huge.next_delay() == 60.0, "a very long outage keeps the wait at the cap without overflowing")
+    steep = R.Backoff(2.0, 1e6, 60.0, rand=lambda: 1.0)
+    steep.tries = 64
+    try:
+        wait = steep.next_delay()
+    except OverflowError as error:
+        wait = error
+    check(wait == 60.0, f"and so does one whose waits grow a million times each try ({wait!r})")
+
+    now = [100.0]
+    with mock.patch.object(R, "clock", lambda: now[0]), mock.patch.object(R.time, "time", lambda: 5e9):
+        guilds = R.GuildBackoff(300, 3600)
+        check(guilds.due(1), "a server that never failed is due")
+        waits_seen = []
+        for _ in range(6):
+            guilds.fail(1)
+            waits_seen.append(guilds.waits[1][0] - now[0])
+        check(
+            waits_seen == [300, 600, 1200, 2400, 3600, 3600],
+            f"a server's waits double up to the cap, on the clock that never jumps ({waits_seen})",
+        )
+        now[0] += 3599
+        early = guilds.due(1)
+        now[0] += 1
+        check(not early and guilds.due(1) and guilds.due(2), "it is due once its wait is over, and only it waited")
+        guilds.waits[1] = (0.0, 100_000)
+        guilds.fail(1)
+        check(guilds.waits[1][0] == now[0] + 3600, "failing for weeks keeps the wait at the cap without overflowing")
+        guilds.fail(2, 1800)
+        given = guilds.waits[2][0] - now[0]
+        guilds.fail(2)
+        check(
+            given == 1800 and guilds.waits[2][0] - now[0] == 600,
+            f"a wait that was given is kept as it is and still counts as a failure ({given}, {guilds.waits[2]})",
+        )
+        guilds.clear(2)
+        guilds.clear(3)
+        guilds.fail(2)
+        check(guilds.waits[2][0] - now[0] == 300, "clearing a server starts its waits over")
+        guilds.prune(iter((2, 9)))
+        check(list(guilds.waits) == [2] and guilds.due(1), f"pruning keeps only the servers named ({guilds.waits})")
 
     stop = asyncio.Event()
     began = time.monotonic()
@@ -542,6 +609,20 @@ def tracker_lines():
         and len(collect.records) == 5
         and "no failure for 20 min" in collect.records[4].getMessage(),
         "an outage with no failure for QUIET_SECONDS ends by itself, with one line",
+    )
+    outage.record_failure(TimeoutError())
+    now.now += 300.0
+    outage.record_failure(TimeoutError())
+    now.now += 3 * 3600.0
+    collect.records.clear()
+    ended = outage.record_recovery()
+    lines = [record.getMessage() for record in collect.records]
+    check(
+        ended is False
+        and not outage.offline
+        and len(lines) == 1
+        and "is back after 5 min, no failure for 20 min" in lines[0],
+        f"an outage nobody looked at for hours ended when it went quiet: the next success doesn't say it lasted until now ({lines})",
     )
     check(
         R.tracker("database") is R.tracker("database") and R.tracker("database") is not R.tracker("discord"),
@@ -657,7 +738,7 @@ def log_filter():
 
 
 def loop_cog():
-    """A new class each time, because keep_running keeps its waiting state per decorated function."""
+    """A cog class whose loop raises the errors its cog is given, one a run, and works once they are used up."""
 
     class LoopCog:
         def __init__(self, errors):
@@ -780,6 +861,107 @@ async def loops():
         real.cancel()
         logging.getLogger("discord.ext.tasks").removeHandler(tasks_log)
     check(not tasks_log.records, f"discord.py's own loop log shows no traceback ({len(tasks_log.records)} lines)")
+
+
+async def separate_cogs():
+    """A loop written once and run by two cogs of one base class: each waits out, and ends, only the outage its own runs found."""
+    now = fresh()
+    LoopCog = loop_cog()
+
+    class Sister(LoopCog):
+        pass
+
+    down, fine = LoopCog([mysql_errors.OperationalError(2013, "Lost"), http_error(503)]), Sister([])
+    await LoopCog.tick.coro(down)
+    await LoopCog.tick.coro(fine)
+    check(fine.runs == 1, "a cog isn't held back by the wait of another cog that runs the same loop")
+    check(R.tracker("database").offline, "and its own run that works doesn't end the outage the other one found")
+    await LoopCog.tick.coro(down)
+    check(down.runs == 1, "which goes on waiting")
+    now.now += 2.1
+    await LoopCog.tick.coro(down)
+    both = sorted(R.offline())
+    now.now += 4.1
+    await LoopCog.tick.coro(down)
+    check(
+        both == ["database", "network"] and down.runs == 3 and R.offline() == [],
+        f"a run that works ends every outage the runs before it found, not only the last ({both}, then {R.offline()})",
+    )
+
+    logged = Collect()
+    logging.getLogger(__name__).addHandler(logged)
+    try:
+        await LoopCog.tick.coro(Sister([KeyError("bug")]))
+    finally:
+        logging.getLogger(__name__).removeHandler(logged)
+    check(
+        [r.getMessage().split(" failed")[0] for r in logged.records] == ["Sister.tick"],
+        f"a bug's line names the cog it happened in ({[r.getMessage() for r in logged.records]})",
+    )
+    stand_in = SimpleNamespace(errors=[], runs=0)
+    await LoopCog.tick.coro(stand_in)
+    check(stand_in.runs == 1, "an object that can't be a key of the waiting states runs all the same")
+    gone = weakref.ref(down)
+    del down
+    gc.collect()
+    check(gone() is None, "an unloaded cog isn't kept alive by its loop's waiting state")
+
+
+async def slow_loops():
+    """On real discord.py loops: one that runs every few hours tries again soon after a database error instead of losing its turn, while one that runs every minute goes by its turns."""
+    fresh()
+    R.clock = time.monotonic
+    real = R.Backoff
+
+    def cog_of(seconds, errors):
+        class Cog:
+            def __init__(self):
+                self.errors, self.runs = list(errors), 0
+
+            @tasks.loop(seconds=seconds)
+            @R.keep_running
+            async def tick(self):
+                self.runs += 1
+                if self.errors:
+                    raise self.errors.pop(0)
+
+        return Cog()
+
+    down = [mysql_errors.OperationalError(2013, "Lost")] * 3
+    slow, quick, stuck, bare = cog_of(6 * 3600, down), cog_of(60, down), cog_of(6 * 3600, down), cog_of(6 * 3600, down)
+    try:
+        R.Backoff = lambda: real(0.02, 2.0, 0.05)
+        slow.tick.start()
+        quick.tick.start()
+        until = time.monotonic() + 5
+        while (slow.runs < 4 or R.offline()) and time.monotonic() < until:
+            await asyncio.sleep(0.01)
+        failures = R.tracker("database").failures
+        ahead = (slow.tick.next_iteration - discord.utils.utcnow()).total_seconds() if slow.tick.is_running() else 0
+        check(
+            slow.runs == 4 and ahead > 5 * 3600 and failures == 0,
+            f"a loop that runs every 6 hours tries again after each wait until it works, then waits for its next turn ({slow.runs} runs, {ahead / 3600:.1f} h ahead)",
+        )
+        check(
+            quick.runs == 1 and quick.tick.is_running(),
+            f"one that runs every minute just waits for its next turn ({quick.runs} run)",
+        )
+        R.Backoff = lambda: real(3600.0, 2.0, 3600.0)
+        task = stuck.tick.start()
+        await asyncio.sleep(0.05)
+        stuck.tick.cancel()
+        began = time.monotonic()
+        await asyncio.wait({task}, timeout=2)
+        check(
+            stuck.runs == 1 and task.cancelled() and time.monotonic() - began < 1,
+            "cancelling the loop during such a wait ends it at once",
+        )
+        await asyncio.wait_for(type(bare).tick.coro(bare), 1)
+        check(bare.runs == 1, "a run called by hand, outside its loop, doesn't wait and try again")
+    finally:
+        R.Backoff = real
+        for cog in (slow, quick, stuck):
+            cog.tick.cancel()
 
 
 class FakeHttp:
@@ -1006,6 +1188,8 @@ async def main():
     tracker_lines()
     log_filter()
     await loops()
+    await separate_cogs()
+    await slow_loops()
     await starting()
     R.clock = time.monotonic
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")

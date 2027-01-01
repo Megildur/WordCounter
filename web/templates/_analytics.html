@@ -15,7 +15,8 @@
 
 {% macro unread() %}<p class="form-hint">This can't be read right now. Try again in a moment.</p>{% endmacro %}
 
-{% macro columns(c, label, empty, first_heading="Day") %}
+{# `first_heading` says what a column is, and in whose time zone: "Day (UTC)". Past 31 columns, each would be too thin to see on a phone, so the drawing keeps its width and scrolls. #}
+{% macro columns(c, label, empty, first_heading) %}
 {% if c.empty %}
 <p class="form-hint">{{ empty }}</p>
 {% else %}
@@ -26,7 +27,9 @@
   </ul>
   {% endif %}
   <p class="an-chart__top" aria-hidden="true">{{ c.top }}</p>
-  <svg class="an-chart__plot" viewBox="0 0 {{ c.width }} 100" preserveAspectRatio="none" role="img" aria-label="{{ label }}. The numbers are in the table below.">
+  {% set wide = c.columns|length > 31 %}
+  {% if wide %}<div class="an-chart__scroll" tabindex="0" role="group" aria-label="{{ label }}, scrolls sideways"><div class="an-chart__wide">{% endif %}
+  <svg class="an-chart__plot" viewBox="0 0 {{ c.width }} 100" preserveAspectRatio="none" role="img" aria-label="{{ label }}, {{ c.columns[0].label }} to {{ c.columns[-1].label }}. The numbers are in the table below.">
     {% for column in c.columns %}
     <g class="an-chart__column">
       <title>{{ column.title }}</title>
@@ -34,9 +37,12 @@
       {% for bar in column.bars %}<rect class="an-bar-{{ bar.slot }}" x="{{ column.x + 0.5 }}" y="{{ bar.y }}" width="3" height="{{ bar.h }}"/>{% endfor %}
     </g>
     {% endfor %}
-    <rect class="an-chart__line" x="0" y="{{ c.line if c.mirrored else 99.5 }}" width="{{ c.width }}" height="0.5"/>
+    <rect class="an-chart__line" x="0" y="{{ c.line }}" width="{{ c.width }}" height="0.5"/>
   </svg>
   <p class="an-chart__ticks" aria-hidden="true">{% for tick in c.ticks %}<span>{{ tick }}</span>{% endfor %}</p>
+  {% if wide %}</div></div>{% endif %}
+  {% if c.bottom is not none %}<p class="an-chart__top" aria-hidden="true">{{ c.bottom }}</p>{% endif %}
+  {% if wide %}<p class="an-chart__hint">Scroll the chart sideways for the earlier days.</p>{% endif %}
   <details class="an-chart__numbers">
     <summary>Show the numbers</summary>
     <div class="table-wrap">
@@ -53,12 +59,13 @@
 {% endif %}
 {% endmacro %}
 
-{% macro ranked(rows, empty) %}
+{# With `code` the names are shown as something typed or found in the code, such as a command. #}
+{% macro ranked(rows, empty, code=false) %}
 {% if rows %}
 <ol class="an-rank">
   {% for row in rows %}
   <li>
-    <span class="an-rank__name"><bdi>{{ row.name }}</bdi></span>
+    <span class="an-rank__name">{% if code %}<code><bdi>{{ row.name }}</bdi></code>{% else %}<bdi>{{ row.name }}</bdi>{% endif %}</span>
     <span class="an-rank__value">{{ row.value }}</span>
     <svg class="an-rank__bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect class="an-bar-1" width="{{ row.width }}" height="4"/></svg>
   </li>

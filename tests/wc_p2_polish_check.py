@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT))
 
 from aiohttp.test_utils import make_mocked_request  # noqa: E402
 from OwnerCommands import CORE_EXTENSIONS, OwnerCog  # noqa: E402
-from cogs.utils import cards, components, counting  # noqa: E402
-from cogs.utils.rules import GuildRules, ServerRules  # noqa: E402
+from cogs.utils import cards, components  # noqa: E402
+from cogs.utils.rules import Author, GuildRules, KeywordRule, Place, ServerRules  # noqa: E402
 from web import dashboard  # noqa: E402
 
 
@@ -34,7 +34,6 @@ def test_owner_extensions_and_sync_clear() -> None:
     bot.extensions = {}
     bot.unload_extension = AsyncMock()
     cog = OwnerCog(bot)
-    cog._admin_only = AsyncMock(return_value=True)
     listed = asyncio.run(cog.all_extensions())
     for name in CORE_EXTENSIONS:
         assert name in listed
@@ -65,22 +64,23 @@ def test_owner_extensions_and_sync_clear() -> None:
 
 
 def test_counting_and_cards() -> None:
-    assert counting.count_links("HTTPS://example.com Http://a.b/c http://x.y") == 3
-    hits = counting.count_keywords("I love c++ and :3 and #1!", ["c++", ":3", "#1", "love", "c++a"])
-    assert hits == {"c++": 1, ":3": 1, "#1": 1, "love": 1}
-    assert counting.count_keywords("eggs c++a foo:3", ["gg", "c++", ":3"]) == {}
+    rules = ServerRules(GuildRules(), tuple(map(KeywordRule, ("c++", ":3", "#1", "love", "c++a"))))
+
+    def measured(text):
+        return rules.measure(text, 0, 0, Place(5, frozenset({5}), "text", True, True), Author(7))
+
+    assert measured("HTTPS://example.com Http://a.b/c http://x.y").attachments == 3
+    assert measured("I love c++ and :3 and #1!").keywords == {"c++": 1, ":3": 1, "#1": 1, "love": 1}
+    assert measured("gloves c++b foo:3").keywords == {}
 
     async def _run() -> None:
-        user = MagicMock(spec=discord.User)
-        asset = MagicMock()
-        asset.with_format.return_value = asset
-        asset.with_size.return_value = asset
-        asset.read = AsyncMock(side_effect=aiohttp.ClientError("cdn reset"))
-        user.display_avatar = asset
-        assert await cards.avatar(user) is None
-
-        asset.read = AsyncMock(side_effect=OSError("network down"))
-        assert await cards.avatar(user) is None
+        user = SimpleNamespace(display_avatar="https://cdn.discordapp.com/avatars/7/abc.png?size=1024")
+        for error in (aiohttp.ClientError("cdn reset"), OSError("network down"), TimeoutError()):
+            session = MagicMock()
+            session.get.side_effect = error
+            with patch.object(cards.http, "get_session", lambda session=session: session):
+                assert await cards.avatar(user) is None
+            assert session.get.call_count == 1
 
     asyncio.run(_run())
     print("PASS test_counting_and_cards")
@@ -109,11 +109,9 @@ async def test_dashboard_former_members() -> None:
     assert dashboard.person(guild, 777, bot)["name"] == "Former member"
 
     db = MagicMock()
-    db.get_leaderboard = AsyncMock(
-        side_effect=lambda metric, gid, cid: [(999111, 50)] if metric == "words" else [(999111, 10)]
-    )
     db.get_member_totals_for_ids = AsyncMock(return_value=({999111: 50}, {999111: 10}))
-    db.get_member_totals = AsyncMock(return_value=({999111: 50}, {999111: 10}))
+    db.get_member_totals = AsyncMock(return_value=({999111: 50}, {999111: 10}, {999111}))
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown"))
     db.get_rules = AsyncMock(return_value=ServerRules())
     bot.db = db
     guild.members = []
@@ -136,8 +134,8 @@ async def test_dashboard_former_members() -> None:
         assert captured["ctx"]["showing_former"] is True
         assert captured["ctx"]["rows"][0]["name"] == "CachedFormer"
         assert captured["ctx"]["chunked"] is False
-        # The former members list reads everyone's words and messages in one call, not two full leaderboards.
-        assert db.get_member_totals.await_count == 1 and db.get_leaderboard.await_count == 0
+        # The former members list reads everyone's words and messages in one call.
+        assert db.get_member_totals.await_count == 1
 
         req2 = make_mocked_request("GET", "/dashboard/5/members?q=999111", app=app)
         await dashboard.members(req2)
@@ -173,7 +171,7 @@ async def test_dashboard_lists_counted_bots() -> None:
     db.get_member_totals_for_ids = AsyncMock(
         side_effect=lambda _gid, ids: ({uid: 7 for uid in ids if uid == 50}, {uid: 3 for uid in ids if uid == 50})
     )
-    bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), get_user=lambda _uid: None)
+    bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), blacklisted=set(), get_user=lambda _uid: None)
     shown = {}
 
     def fake_render(_req, _tmpl, _active, **ctx):

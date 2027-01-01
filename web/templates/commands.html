@@ -9,7 +9,7 @@
 {% macro entry(cmd) %}
         <article class="cmd">
           <div class="cmd__head">
-            <h2 class="cmd__name">{{ cmd.name }}</h2>
+            <h3 class="cmd__name">{{ cmd.name }}</h3>
             <span class="cmd__tags">
               {% if cmd.reach == "anywhere" %}
                 <span class="reach reach--anywhere" title="Works in DMs, group chats and servers without WordCounter once you add it to your apps">Works anywhere</span>
@@ -50,7 +50,7 @@
 {{ ui.pixel_banner("commands.png") }}
       <p class="eyebrow">Reference</p>
       <h1 class="page-title display">Commands</h1>
-      <p class="page-lede">Your guide to all {{ slash_total }} slash commands and {{ apps_total }} right-click apps, the same guide <code>/help</code> opens in Discord.</p>
+      <p class="page-lede">Your guide to all {{ slash_total }} slash commands and {{ apps_total }} right-click apps, with every option. In Discord, <code>/help</code> opens a shorter guide.</p>
       <dl class="reach-key">
         <div>
           <dt><span class="reach reach--anywhere">Works anywhere</span></dt>
@@ -58,11 +58,11 @@
         </div>
         <div>
           <dt><span class="reach reach--server">Server with WordCounter</span></dt>
-          <dd>These only work in servers that have WordCounter. <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer">Add it to a server</a>.</dd>
+          <dd>These only work in servers that have WordCounter. <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer">Add it to a server{{ ui.new_tab() }}</a>.</dd>
         </div>
         <div>
           <dt><span class="perm-tag">Permissions</span></dt>
-          <dd>A command that's only for staff says which permission you need. Every command needs WordCounter to have View Channel, Send Messages and Embed Links where you use it, and each one lists anything else it needs. The invite link gives WordCounter all of these.</dd>
+          <dd>A command that needs a permission from you says which one, and each one lists what WordCounter needs to have besides View Channel and Send Messages. The invite link gives WordCounter all of these except Manage Server, which only the server banner needs: give it to WordCounter's role to use <code>/banner</code>.</dd>
         </div>
       </dl>
     </header>
@@ -85,10 +85,11 @@
     </form>
 
     <p class="results" aria-live="polite">
-      <span>Showing <b>{{ shown }}</b> of {{ total }}{% if module_name %} in <b>{{ module_name }}</b>{% endif %}{% if query %} matching <b>{{ query }}</b>{% endif %}</span>
+      <span>Showing <b>{{ shown }}</b> of {{ total }}{% if module_name %} in <b>{{ module_name }}</b>{% endif %}{% if query %} matching <b><bdi>{{ query }}</bdi></b>{% endif %}{% if anywhere %} that work anywhere{% endif %}</span>
     </p>
 
     {% if slash %}
+      <h2 class="subhead display section-gap">Slash commands</h2>
       <div class="cmd-list">
         {% for cmd in slash %}{{ entry(cmd) }}{% endfor %}
       </div>
@@ -116,7 +117,7 @@
       </div>
       <div class="callout__actions">
         {{ ui.dashboard_link("btn btn--primary") }}
-        <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--ghost">Support server</a>
+        <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--ghost">Support server{{ ui.new_tab() }}</a>
       </div>
     </aside>
   </div>

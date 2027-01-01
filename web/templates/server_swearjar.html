@@ -1,19 +1,79 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}Swear jar, {{ guild.name }}, WordCounter{% endblock %}
 
-{% block server_content %}
-{% if running %}
-  <div class="alert alert--error" role="status">
-    <span class="alert__label">Busy</span>
-    <p>An analysis is running in this server. Swear jar resets come back once it finishes.</p>
+{# A text field of the form `f`, with what is wrong with it below. `saved` is what it holds until something is typed. #}
+{% macro box(f, name, id, label, saved, maxlength, inputmode="text", hint=None) %}
+<div class="form-row{% if f.errors[name] %} has-error{% endif %}" data-field="{{ name }}">
+  <label for="{{ id }}">{{ label }}</label>
+  <input class="input" id="{{ id }}" name="{{ name }}" value="{{ f.text(name, saved) }}" inputmode="{{ inputmode }}" maxlength="{{ maxlength }}" aria-describedby="{% if hint %}help-{{ id }} {% endif %}err-{{ id }}"{% if f.errors[name] %} aria-invalid="true"{% endif %}>
+  {% if hint %}<p class="form-hint" id="help-{{ id }}">{{ hint }}</p>{% endif %}
+  {{ ui.field_error(id, f.errors[name]) }}
+</div>
+{% endmacro %}
+
+{# Where a goal is announced and whether that pings everyone, in the form `f`. `id` and `asks`, the question above the channels, tell the page's two goal forms apart. #}
+{% macro announcement(f, id, channel_id, ping, asks) %}
+{% if goal_channels %}
+  {{ ui.picklist("channel", [{"label": None, "options": [{"id": "", "label": "No announcement"}] + goal_channels}], asks, kind="radio", selected=f.text("channel", channel_id or ""), id=id ~ "-channel", error=f.errors.channel) }}
+{% else %}
+  <div data-field="channel">
+    <p class="form-hint">WordCounter can't send messages in any text channel you can see, so there is nowhere to announce it.</p>
+    {{ ui.field_error(id ~ "-channel", f.errors.channel) }}
   </div>
 {% endif %}
+<div data-field="ping">
+  <label class="check" for="{{ id }}-ping">
+    <input type="checkbox" id="{{ id }}-ping" name="ping" value="yes" aria-describedby="err-{{ id }}-ping"{% if f.picked("ping", "yes", ping) %} checked{% endif %}>
+    <span>Ping @everyone when it's reached</span>
+  </label>
+  {{ ui.field_error(id ~ "-ping", f.errors.ping) }}
+</div>
+{% endmacro %}
+
+{# The yes that ending or replacing a goal needs, which is about the goal the form's `started_at` names. #}
+{% macro agree(f, id, text, asks=true) %}
+<input type="hidden" name="started_at" value="{{ goal.started_at if goal and not goal.completed_at else '' }}">
+<div data-field="confirm"{% if not asks and not f.errors.confirm %} hidden{% endif %}>
+  <label class="check" for="{{ id }}">
+    <input type="checkbox" id="{{ id }}" name="confirm" value="yes" aria-describedby="err-{{ id }}"{% if asks %} required{% endif %}>
+    <span>{{ text }}</span>
+  </label>
+  {{ ui.field_error(id, f.errors.confirm) }}
+</div>
+{% endmacro %}
+
+{% block server_content %}
+<div class="page-intro">
+  <h2 class="subhead display">Swear jar</h2>
+  <p>Fines members for swearing, lets them pay it back with clean days, and saves the fines up for a goal.</p>
+</div>
+{% if analysis.refuses_jar %}{{ ui.analysis_notice(analysis) }}{% endif %}
+{% if attention %}
+  <section class="panel panel--note" aria-labelledby="jar-attention-title">
+    <h3 id="jar-attention-title">Needs attention</h3>
+    <ul class="item-list">
+      {% for text, href, place in attention %}
+        <li><span>{{ text }}</span> <a class="link" href="{{ href }}">Go to {{ place }}</a></li>
+      {% endfor %}
+    </ul>
+  </section>
+{% endif %}
+<nav class="tabs" aria-label="On this page">
+  <a href="#jar-mode-title">Reactions</a>
+  <a href="#jar-fines-title">Fines</a>
+  <a href="#jar-words-title">Words</a>
+  <a href="#jar-channels-title">Channels</a>
+  <a href="#jar-roles-title">Roles</a>
+  <a href="#jar-goal-title">Goal</a>
+  <a href="#jar-reset-title">Reset</a>
+</nav>
 <section class="panel" aria-labelledby="jar-status-title">
-  <h2 id="jar-status-title">Swear jar</h2>
+  <h3 id="jar-status-title">The jar is {{ "on" if jar.enabled else "off" }}</h3>
   {% if jar.enabled %}
-    <p>On. Every swear costs, and debt is only paid back by not swearing: each clean active day (5 or more messages, no swears) pays back {{ unit }}.</p>
+    <p>Every swear costs, and debt is only paid back by not swearing: each clean active day (5 or more messages, no swears) pays back {{ unit }}.</p>
   {% else %}
-    <p>Off. Turn it on to start fining swears in this server.</p>
+    <p>Turn it on to start fining swears in this server.</p>
   {% endif %}
   <p class="form-hint">{{ spam_note }} Run <code>/analyze_chat swears</code> in Discord to add past swears to the Swears leaderboard. Past swears aren't fined.</p>
   <form method="post" class="form">
@@ -31,69 +91,60 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-mode-title">
-  <h2 id="jar-mode-title">When someone swears</h2>
-  <form method="post" class="form">
+  <h3 id="jar-mode-title">When someone swears</h3>
+  <form method="post" class="form" data-track="mode">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="mode">
     <input type="hidden" name="tab" value="{{ words.tab }}">
-    <fieldset class="choices">
+    {% set f = form("mode") %}
+    <fieldset class="choices" data-field="mode" aria-describedby="err-jar-mode">
       <legend class="sr-only">When someone swears</legend>
       <label class="choice">
-        <input type="radio" name="mode" value="react" {% if not jar.delete_mode %}checked{% endif %}>
+        <input type="radio" name="mode" value="react"{% if f.picked("mode", "react", not jar.delete_mode) %} checked{% endif %}>
         <span><b>Fine and react</b>The message stays up and gets a 🫙 reaction, or 🚫 while someone is spamming.</span>
       </label>
       <label class="choice">
-        <input type="radio" name="mode" value="delete" {% if jar.delete_mode %}checked{% endif %}>
+        <input type="radio" name="mode" value="delete"{% if f.picked("mode", "delete", jar.delete_mode) %} checked{% endif %}>
         <span><b>Delete and fine</b>The message is deleted, and a notice saying why and what they were fined shows for 5 seconds.{% if not can_delete %} WordCounter needs the Manage Messages permission for this.{% endif %}</span>
       </label>
+      {{ ui.field_error("jar-mode", f.errors.mode) }}
     </fieldset>
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save</button></div>
   </form>
 </section>
 
 <section class="panel" aria-labelledby="jar-fines-title">
-  <h2 id="jar-fines-title">Fines</h2>
+  <h3 id="jar-fines-title">Fines</h3>
   <p>Each swear costs its tier's price in units, and a message is fined for at most its 3 priciest swears. One unit is worth {{ unit }} right now.</p>
-  <form method="post" class="form">
+  <form method="post" class="form" data-track="fines">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="fines">
     <input type="hidden" name="tab" value="{{ words.tab }}">
-    <fieldset class="choices">
+    {% set f = form("fines") %}
+    <input type="hidden" name="seen" value="{{ f.text('seen', fines_opened) }}">
+    <fieldset class="choices" data-field="currency" aria-describedby="err-jar-currency">
       <legend class="form-label">Show fines as</legend>
       <label class="choice">
-        <input type="radio" name="currency" value="money" {% if jar.currency == "money" %}checked{% endif %}>
+        <input type="radio" name="currency" value="money"{% if f.picked("currency", "money", jar.currency == "money") %} checked{% endif %}>
         <span><b>Money</b>Like $0.25 per unit.</span>
       </label>
       <label class="choice">
-        <input type="radio" name="currency" value="tokens" {% if jar.currency == "tokens" %}checked{% endif %}>
+        <input type="radio" name="currency" value="tokens"{% if f.picked("currency", "tokens", jar.currency == "tokens") %} checked{% endif %}>
         <span><b>Tokens</b>Your own server currency, like Jar Dimes.</span>
       </label>
+      {{ ui.field_error("jar-currency", f.errors.currency) }}
     </fieldset>
-    <div class="form-grid">
-      <div class="form-row">
-        <label for="jar-unit">Money: value of one unit, in dollars</label>
-        <input class="input" id="jar-unit" name="unit" value="{{ '%.2f'|format(jar.unit_cents / 100) }}" inputmode="decimal" maxlength="10">
-      </div>
-      <div class="form-row">
-        <label for="jar-per-unit">Tokens: how many per unit</label>
-        <input class="input" id="jar-per-unit" name="tokens_per_unit" value="{{ jar.tokens_per_unit }}" inputmode="numeric" maxlength="6">
-      </div>
-      <div class="form-row">
-        <label for="jar-token-name">Tokens: name for one</label>
-        <input class="input" id="jar-token-name" name="token_name" value="{{ jar.token_name }}" maxlength="30">
-      </div>
-      <div class="form-row">
-        <label for="jar-token-plural">Tokens: name for more than one</label>
-        <input class="input" id="jar-token-plural" name="token_plural" value="{{ jar.token_plural }}" maxlength="30">
-      </div>
+    <div class="form-grid" data-show-when="currency=money">
+      {{ box(f, "unit", "jar-unit", "Money: value of one unit, in dollars", "%.2f"|format(jar.unit_cents / 100), 10, "decimal") }}
+    </div>
+    <div class="form-grid" data-show-when="currency=tokens">
+      {{ box(f, "tokens_per_unit", "jar-per-unit", "Tokens: how many per unit", jar.tokens_per_unit, 6, "numeric") }}
+      {{ box(f, "token_name", "jar-token-name", "Tokens: name for one", jar.token_name, 30) }}
+      {{ box(f, "token_plural", "jar-token-plural", "Tokens: name for more than one", jar.token_plural, 30) }}
     </div>
     <div class="form-grid">
       {% for tier in tiers %}
-        <div class="form-row">
-          <label for="jar-tier{{ tier.tier }}">{{ tier.name }}, in units</label>
-          <input class="input" id="jar-tier{{ tier.tier }}" name="tier{{ tier.tier }}" value="{{ tier.price }}" inputmode="numeric" maxlength="4">
-          <p class="form-hint">Now {{ tier.money }} per swear.</p>
-        </div>
+        {{ box(f, "tier" ~ tier.tier, "jar-tier" ~ tier.tier, tier.name ~ ", in units", tier.price, 5, "numeric", "Now " ~ tier.money ~ " per swear.") }}
       {% endfor %}
     </div>
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save fines</button></div>
@@ -101,7 +152,7 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-words-title">
-  <h2 id="jar-words-title">Words</h2>
+  <h3 id="jar-words-title">Words</h3>
   <p>The default list has {% for lang in words.languages %}{{ lang.size|num }} {{ lang.name }}{% if not loop.last %} and {% endif %}{% endfor %} swears and slurs in three tiers. Turn on the languages your server speaks: words in a language that's off aren't fined. Add your own words, move words to another tier, or take them off. Matching ignores case and accents, and catches leetspeak like <code>sh!t</code>, stretched letters and spaced-out letters like <code>f u c k</code>.</p>
   {% for lang in words.languages %}
     <form method="post" class="form">
@@ -116,26 +167,27 @@
       </div>
     </form>
   {% endfor %}
-  {% if has_overrides %}<p class="form-hint">Your changes: {{ words.added|num }} added, {{ words.moved|num }} moved, {{ words.removed|length|num }} taken off in {{ words.tab_name }}. The jar fines {{ words.total|num }} words now.</p>{% endif %}
+  {% if has_overrides %}<p class="form-hint">Your changes: {{ words.added|num }} added, {{ words.moved|num }} moved, {{ words.taken_off|num }} taken off. The jar fines {{ words.total|num }} words now.</p>{% endif %}
 
-  <h3 class="panel__sub">On the list</h3>
+  <h4 class="panel__sub" id="jar-list-title">On the list</h4>
   <nav class="segmented" aria-label="Word lists">
     {% for item in words.tabs %}
-      <a href="?lang={{ item.key }}#jar-words-title" {% if item.key == words.tab %}aria-current="true"{% endif %}>{{ item.name }} ({{ item.count|num }}){% if item.off %} &middot; off{% endif %}</a>
+      <a href="?lang={{ item.key }}#jar-list-title" {% if item.key == words.tab %}aria-current="true"{% endif %}>{{ item.name }} ({{ item.count|num }}){% if item.off %} &middot; off{% endif %}</a>
     {% endfor %}
   </nav>
   {% if words.tab_off %}<p class="form-hint">{{ words.tab_name }} is off, so these words aren't fined. You can still change them, ready for when it's on.</p>{% endif %}
-  <form method="post" class="form">
+  <form method="post" class="form" data-track="words {{ words.tab }}" data-picks>
     {{ ui.csrf_field() }}
     <input type="hidden" name="tab" value="{{ words.tab }}">
-    <p class="form-hint">A * means endings count too, so <code>yeet*</code> also catches yeeted. A word between stars, like <code>*yeet*</code>, also counts inside longer words. Tick words, then move them or take them off the list.</p>
+    {% set picks = form("words_move", "words_drop") %}
+    <p class="form-hint">A * means endings count too, so <code>yeet*</code> also catches yeeted. Default words shown between stars also count inside longer words. Tick words, then move them or take them off the list.</p>
     {% for tier in tiers %}
       <fieldset class="word-tier">
         <legend><b>{{ tier.name }}</b> <span>{{ ui.counted(tier.words|length, "word") }} &middot; {{ tier.money }} per swear</span></legend>
         {% if tier.words %}
           <div class="word-grid">
             {% for key, word, note in tier.words %}
-              <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"><span>{{ word }}{% if note %} <small>{{ note }}</small>{% endif %}</span></label>
+              <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"{% if picks.picked("word", key) %} checked{% endif %}><span>{{ word }}{% if note %} <small>{{ note }}</small>{% endif %}</span></label>
             {% endfor %}
           </div>
         {% else %}
@@ -143,14 +195,17 @@
         {% endif %}
       </fieldset>
     {% endfor %}
-    <fieldset class="tier-pick">
+    <fieldset class="tier-pick" data-field="tier" aria-describedby="err-jar-move-tier">
       <legend class="form-label">Move ticked words to</legend>
       <div class="tier-pick__options">
         {% for tier in tiers %}
-          <label><input type="radio" name="tier" value="{{ tier.tier }}"><span>{{ tier.name }}</span></label>
+          <label><input type="radio" name="tier" value="{{ tier.tier }}"{% if picks.picked("tier", tier.tier) %} checked{% endif %}><span>{{ tier.name }}</span></label>
         {% endfor %}
       </div>
+      {{ ui.field_error("jar-move-tier", picks.errors.tier) }}
     </fieldset>
+    <div data-field="word">{{ ui.field_error("jar-picks", picks.errors.word) }}</div>
+    {{ ui.form_problem(picks.errors) }}
     <div class="form-actions">
       <button type="submit" name="action" value="words_move" class="btn btn--primary">Move ticked words</button>
       <button type="submit" name="action" value="words_drop" class="btn btn--ghost">Take ticked words off the list</button>
@@ -158,40 +213,47 @@
   </form>
 
   {% if words.removed %}
-    <h3 class="panel__sub">Taken off the list</h3>
-    <form method="post" class="form">
+    <h4 class="panel__sub">Taken off the list</h4>
+    <form method="post" class="form" data-track="removed {{ words.tab }}" data-picks>
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="words_back">
       <input type="hidden" name="tab" value="{{ words.tab }}">
+      {% set back = form("words_back") %}
       <fieldset class="word-tier">
         <legend><span class="word-tier__count">{{ ui.counted(words.removed|length, "default word") }} the jar ignores</span></legend>
         <div class="word-grid">
           {% for key, word, note in words.removed %}
-            <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"><span>{{ word }} <small>{{ note }}</small></span></label>
+            <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"{% if back.picked("word", key) %} checked{% endif %}><span>{{ word }} <small>{{ note }}</small></span></label>
           {% endfor %}
         </div>
       </fieldset>
+      <div data-field="word">{{ ui.field_error("jar-back", back.errors.word) }}</div>
+      {{ ui.form_problem(back.errors) }}
       <div class="form-actions"><button type="submit" class="btn btn--ghost">Put ticked words back</button></div>
     </form>
   {% endif %}
 
-  <h3 class="panel__sub">Add words</h3>
-  <form method="post" class="form">
+  <h4 class="panel__sub">Add words</h4>
+  <form method="post" class="form" data-track="add words">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="words_add">
-    <input type="hidden" name="tab" value="yours">
-    <div class="form-row">
+    <input type="hidden" name="tab" value="{{ words.tab }}">
+    {% set add = form("words_add") %}
+    <div class="form-row{% if add.errors.words %} has-error{% endif %}" data-field="words">
       <label for="jar-words">Words</label>
-      <textarea class="input" id="jar-words" name="words" maxlength="2000" spellcheck="false" placeholder="pog, yeet*"></textarea>
-      <p class="form-hint">Separate them with commas or new lines. A word that's already on the list moves to the tier you pick. Your words count whichever languages are on.</p>
+      <textarea class="input" id="jar-words" name="words" maxlength="{{ words_length }}" required spellcheck="false" placeholder="pog, yeet*" aria-describedby="help-jar-words err-jar-words"{% if add.errors.words %} aria-invalid="true"{% endif %}>
+{{ add.text("words", "") }}</textarea>
+      <p class="form-hint" id="help-jar-words">Separate them with commas or new lines. A word that's already on the list moves to the tier you pick. Your words count whichever languages are on, and you can add up to {{ own_words_limit }}.</p>
+      {{ ui.field_error("jar-words", add.errors.words) }}
     </div>
-    <fieldset class="tier-pick">
+    <fieldset class="tier-pick" data-field="tier" aria-describedby="err-jar-add-tier">
       <legend class="form-label">Tier</legend>
       <div class="tier-pick__options">
         {% for tier in tiers %}
-          <label><input type="radio" name="tier" value="{{ tier.tier }}" {% if tier.tier == 3 %}checked{% endif %}><span>{{ tier.name }} <small>{{ tier.money }}</small></span></label>
+          <label><input type="radio" name="tier" value="{{ tier.tier }}"{% if add.picked("tier", tier.tier, tier.tier == 3) %} checked{% endif %}><span>{{ tier.name }} <small>{{ tier.money }}</small></span></label>
         {% endfor %}
       </div>
+      {{ ui.field_error("jar-add-tier", add.errors.tier) }}
     </fieldset>
     <div class="form-actions"><button type="submit" class="btn btn--primary">Add words</button></div>
   </form>
@@ -207,19 +269,20 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-channels-title">
-  <h2 id="jar-channels-title">Channels</h2>
-  <p>The jar listens wherever WordCounter tracks messages (see the Settings tab), with these exceptions.</p>
+  <h3 id="jar-channels-title">Channels</h3>
+  {% set tracking_link %}<a class="link" href="/dashboard/{{ guild.id }}/settings">Tracking &amp; channels</a>{% endset %}
+  <p>{{ listens_in }}. {% if tracking %}Change that in {{ tracking_link }}.{% else %}Turn tracking on in {{ tracking_link }}, or tick channels to listen in below.{% endif %} The exceptions here come first.</p>
   {% if rules %}
     <ul class="item-list">
       {% for item in rules %}
         <li>
-          <span>{{ item.label }} <span class="muted">{{ "also listens" if item.rule == "include" else "never listens" }}</span></span>
+          <span><bdi>{{ item.label }}</bdi> <span class="muted">{{ "also listens" if item.rule == "include" else "never listens" }}</span></span>
           <form method="post" class="inline-form">
             {{ ui.csrf_field() }}
             <input type="hidden" name="action" value="rule_remove">
             <input type="hidden" name="tab" value="{{ words.tab }}">
             <input type="hidden" name="channel" value="{{ item.id }}">
-            <button type="submit" class="btn btn--sm btn--quiet">Remove<span class="sr-only"> {{ item.label }}</span></button>
+            <button type="submit" class="btn btn--sm btn--quiet">Remove<span class="sr-only"> <bdi>{{ item.label }}</bdi></span></button>
           </form>
         </li>
       {% endfor %}
@@ -228,10 +291,11 @@
     <p class="form-hint">No exceptions.</p>
   {% endif %}
   {% if add_groups %}
-    <form method="post" class="form">
+    <form method="post" class="form" data-track="channels" data-picks>
       {{ ui.csrf_field() }}
       <input type="hidden" name="tab" value="{{ words.tab }}">
-      {{ ui.checklist("channel", add_groups, "Channels or categories", hint="Tick as many as you like.") }}
+      {% set f = form("rule_include", "rule_exclude") %}
+      {{ ui.picklist("channel", add_groups, "Channels or categories", hint="Tick as many as you like.", selected=f.ticks("channel"), id="jar-rules", error=f.errors.channel) }}
       <div class="form-actions">
         <button type="submit" name="action" value="rule_include" class="btn btn--primary">Also listen here</button>
         <button type="submit" name="action" value="rule_exclude" class="btn btn--ghost">Never listen here</button>
@@ -241,6 +305,7 @@
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="age_toggle">
+    <input type="hidden" name="state" value="{{ 'check' if jar.skip_age_restricted else 'skip' }}">
     <input type="hidden" name="tab" value="{{ words.tab }}">
     <p>Age-restricted channels are <strong>{{ "skipped" if jar.skip_age_restricted else "checked" }}</strong>.</p>
     <div class="form-actions">
@@ -250,18 +315,20 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-roles-title">
-  <h2 id="jar-roles-title">Roles</h2>
-  <p>Potty Mouth goes to the member fined the most each week and moves every Monday (UTC). The clean streak role is given at a 14-day clean streak and taken away when they swear.</p>
+  <h3 id="jar-roles-title">Roles</h3>
+  <p>Potty Mouth goes to the member fined the most each week and moves every Monday (UTC). The clean streak role is given at a 14-day clean streak and taken away when they swear. Neither can have moderator permissions, and pinging everyone, muting in voice and seeing the audit log count as some, unless @everyone has them too.</p>
   {% if not can_manage_roles %}<p class="form-hint">WordCounter needs the Manage Roles permission to hand these out.</p>{% endif %}
   {% if potty_current %}
-    <p class="form-hint">Current Potty Mouth role: <strong>{{ potty_current.label }}</strong>{% if potty_current.problem %} &mdash; {{ potty_current.problem }}{% endif %}</p>
+    <p class="form-hint">Current Potty Mouth role: <strong><bdi>{{ potty_current.label }}</bdi></strong>{% if potty_current.problem %} &mdash; {{ potty_current.problem }}{% endif %}</p>
   {% endif %}
   {% if clean_current %}
-    <p class="form-hint">Current clean streak role: <strong>{{ clean_current.label }}</strong>{% if clean_current.problem %} &mdash; {{ clean_current.problem }}{% endif %}</p>
+    <p class="form-hint">Current clean streak role: <strong><bdi>{{ clean_current.label }}</bdi></strong>{% if clean_current.problem %} &mdash; {{ clean_current.problem }}{% endif %}</p>
   {% endif %}
-  <form method="post" class="form">
+  <form method="post" class="form" data-track="roles">
     {{ ui.csrf_field() }}
+    {% set f = form("roles") %}
     <input type="hidden" name="action" value="roles">
+    <input type="hidden" name="seen" value="{{ f.text('seen', roles_opened) }}">
     <input type="hidden" name="tab" value="{{ words.tab }}">
     {% set potty_keep = [{"id": "keep", "label": "Keep current (" ~ potty_current.label ~ ")"}] if potty_current and not potty_current.assignable else [] %}
     {% set clean_keep = [{"id": "keep", "label": "Keep current (" ~ clean_current.label ~ ")"}] if clean_current and not clean_current.assignable else [] %}
@@ -269,68 +336,67 @@
     {% set clean_groups = [{"label": None, "options": clean_keep + [{"id": "", "label": "No role"}] + clean_roles}] %}
     {% set potty_selected = "keep" if potty_current and not potty_current.assignable else (jar.potty_role_id or "") %}
     {% set clean_selected = "keep" if clean_current and not clean_current.assignable else (jar.clean_role_id or "") %}
-    {{ ui.checklist("potty_role_id", potty_groups, "Potty Mouth role", kind="radio", selected=potty_selected, hint="Only dedicated roles (up to 10 holders) without moderator permissions that both WordCounter and you can assign are listed.") }}
-    {{ ui.checklist("clean_role_id", clean_groups, "Clean streak role", kind="radio", selected=clean_selected, hint="Only roles without moderator permissions that both WordCounter and you can assign are listed.") }}
+    {{ ui.picklist("potty_role_id", potty_groups, "Potty Mouth role", kind="radio", selected=f.text("potty_role_id", potty_selected), id="jar-potty-role", error=f.errors.potty_role_id, hint="Only dedicated roles (up to 10 holders) without moderator permissions that both WordCounter and you can assign are listed.") }}
+    {{ ui.picklist("clean_role_id", clean_groups, "Clean streak role", kind="radio", selected=f.text("clean_role_id", clean_selected), id="jar-clean-role", error=f.errors.clean_role_id, hint="Only roles without moderator permissions that both WordCounter and you can assign are listed.") }}
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save roles</button></div>
   </form>
 </section>
 
 <section class="panel" aria-labelledby="jar-goal-title">
-  <h2 id="jar-goal-title">Goal</h2>
+  <h3 id="jar-goal-title">Goal</h3>
   {% if goal and not goal.completed_at %}
-    <p>Saving up for <strong>{{ goal.label }}</strong>: {{ goal.progress_text }} of {{ goal.target_text }} ({{ goal.percent }}%).</p>
+    <p>Saving up for <strong><bdi>{{ goal.label }}</bdi></strong>: {{ goal.progress_text }} of {{ goal.target_text }} ({{ goal.percent }}%).</p>
     <progress class="jar-progress" value="{{ goal.progress }}" max="{{ goal.target }}">{{ goal.percent }}%</progress>
   {% elif goal %}
-    <p>The last goal, <strong>{{ goal.label }}</strong>, was reached. Set a new one below.</p>
+    <p>The last goal, <strong><bdi>{{ goal.label }}</bdi></strong>, was reached. Set a new one below.</p>
   {% else %}
     <p>No goal right now. Set one, like $50 for a movie night, and the jar posts once when it's reached.</p>
   {% endif %}
   {% set active = goal and not goal.completed_at %}
   {% if active %}
-    <h3 class="panel__sub">Announcement settings</h3>
+    {% if goal_trouble %}
+      <p class="form-hint form-hint--warn">{{ goal_trouble }}</p>
+    {% elif not goal.channel_id %}
+      <p class="form-hint">This goal has no channel, so nothing is posted when it's reached.</p>
+    {% endif %}
+    <h4 class="panel__sub">Announcement settings</h4>
     <p class="form-hint">Change where the goal is announced or whether it pings @everyone without resetting progress.</p>
-    <form method="post" class="form">
+    <form method="post" class="form" data-track="goal announcement">
       {{ ui.csrf_field() }}
+      {% set f = form("goal_update") %}
       <input type="hidden" name="action" value="goal_update">
       <input type="hidden" name="tab" value="{{ words.tab }}">
-      {% if goal_channels %}
-        {{ ui.checklist("channel", [{"label": None, "options": goal_channels}], "Announce it in", kind="radio", selected=goal.channel_id) }}
-      {% endif %}
-      <label class="check" for="jar-goal-update-ping">
-        <input type="checkbox" id="jar-goal-update-ping" name="ping" value="yes" {% if goal.ping %}checked{% endif %}>
-        <span>Ping @everyone when it's reached</span>
-      </label>
+      <input type="hidden" name="started_at" value="{{ f.text('started_at', goal.started_at) }}">
+      <input type="hidden" name="seen" value="{{ f.text('seen', goal.opened) }}">
+      {{ announcement(f, "jar-goal-update", goal.channel_id, goal.ping, "Announce this goal in") }}
+      {{ ui.form_problem(f.errors) }}
       <div class="form-actions"><button type="submit" class="btn btn--primary">Save announcement settings</button></div>
     </form>
-    <h3 class="panel__sub">Start a new goal</h3>
+    <h4 class="panel__sub">Start a new goal</h4>
     {% if goal.progress > 0 %}
-      <p class="form-hint">Saving a new goal replaces <strong>{{ goal.label }}</strong> and resets collected progress back to zero.</p>
+      <p class="form-hint">Saving a new goal replaces <strong><bdi>{{ goal.label }}</bdi></strong> and resets collected progress back to zero.</p>
     {% endif %}
   {% endif %}
-  <form method="post" class="form">
+  <form method="post" class="form" data-track="goal">
     {{ ui.csrf_field() }}
+    {% set f = form("goal_set") %}
     <input type="hidden" name="action" value="goal_set">
     <input type="hidden" name="tab" value="{{ words.tab }}">
+    <input type="hidden" name="currency" value="{{ jar.currency }}" data-as-typed="amount">
     <div class="form-grid">
-      <div class="form-row">
+      <div class="form-row{% if f.errors.label %} has-error{% endif %}" data-field="label">
         <label for="jar-goal-label">What the jar is saving up for</label>
-        <input class="input" id="jar-goal-label" name="label" value="{{ goal.label if active else '' }}" maxlength="100" placeholder="Movie night">
+        <input class="input" id="jar-goal-label" name="label" value="{{ f.text('label', goal.label if active else '') }}" maxlength="{{ goal_label_limit }}" required placeholder="Movie night" aria-describedby="err-jar-goal-label">
+        {{ ui.field_error("jar-goal-label", f.errors.label) }}
       </div>
-      <div class="form-row">
-        <label for="jar-goal-amount">Amount to reach</label>
-        <input class="input" id="jar-goal-amount" name="amount" value="{{ goal.target_input if active else '' }}" inputmode="decimal" maxlength="12" placeholder="50">
+      <div class="form-row{% if f.errors.amount %} has-error{% endif %}" data-field="amount">
+        <label for="jar-goal-amount">Amount to reach, in {{ counted_in }}</label>
+        <input class="input" id="jar-goal-amount" name="amount" value="{{ f.text('amount', goal.target_input if active else '') }}" inputmode="decimal" maxlength="{{ amount_length }}" required placeholder="50" aria-describedby="err-jar-goal-amount">
+        {{ ui.field_error("jar-goal-amount", f.errors.amount) }}
       </div>
     </div>
-    {% if goal_channels %}
-      {{ ui.checklist("channel", [{"label": None, "options": goal_channels}], "Announce it in", kind="radio", selected=goal.channel_id if active else None) }}
-    {% endif %}
-    <label class="check" for="jar-goal-ping">
-      <input type="checkbox" id="jar-goal-ping" name="ping" value="yes" {% if active and goal.ping %}checked{% endif %}>
-      <span>Ping @everyone when it's reached</span>
-    </label>
-    {% if active and goal.progress > 0 %}
-      {{ ui.confirm("jar-goal-replace-confirm", "Replace the active goal and reset its progress to zero.") }}
-    {% endif %}
+    {{ announcement(f, "jar-goal", goal.channel_id if active else None, active and goal.ping, "Announce the new goal in") }}
+    {{ agree(f, "jar-goal-replace-confirm", "Replace the active goal and reset its progress to zero.", goal and goal.asks) }}
     <div class="form-actions"><button type="submit" class="btn {{ 'btn--ghost' if active else 'btn--primary' }}">{{ "Replace goal" if active else "Set goal" }}</button></div>
   </form>
   {% if active %}
@@ -338,7 +404,7 @@
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="goal_end">
       <input type="hidden" name="tab" value="{{ words.tab }}">
-      {{ ui.confirm("jar-goal-end-confirm", "End this goal and delete its progress.") }}
+      {{ agree(form("goal_end"), "jar-goal-end-confirm", "End this goal and delete its progress.") }}
       <div class="form-actions"><button type="submit" class="btn btn--danger-solid">End goal</button></div>
     </form>
   {% endif %}
@@ -346,13 +412,13 @@
 
 <section class="panel panel--danger" aria-labelledby="jar-reset-title">
   <h3 id="jar-reset-title">Reset the whole jar</h3>
-  <p>Deletes every member's swear counts, fines, wallet and streak, and starts the goal again from zero. Settings and words stay. To reset one member, open them from Members.</p>
+  <p>Deletes every member's swear counts, fines, wallet and streak, and starts a running goal again from zero. Settings, words and a goal that was reached stay. Members keep the clean streak role until they swear, and the Potty Mouth role until it moves on Monday (UTC). To reset one member, open them from <a class="link" href="/dashboard/{{ guild.id }}/members">Members</a>.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="jar_reset">
     <input type="hidden" name="tab" value="{{ words.tab }}">
     {{ ui.confirm("jar-reset-confirm", "I understand this resets the swear jar for everyone.") }}
-    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if running %}disabled{% endif %}>Reset the whole jar</button></div>
+    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_jar %}disabled{% endif %}>Reset the whole jar</button></div>
   </form>
 </section>
 {% endblock %}

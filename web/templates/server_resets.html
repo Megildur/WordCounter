@@ -1,0 +1,69 @@
+{% extends "server_base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}Data &amp; resets, {{ guild.name }}, WordCounter{% endblock %}
+
+{% block server_content %}
+{% if analysis.refuses_counts %}{{ ui.analysis_notice(analysis) }}{% endif %}
+
+<section class="panel panel--danger" aria-labelledby="reset-channel-title">
+  <h2 id="reset-channel-title">Reset a channel</h2>
+  <p>Deletes every member's counts and monthly history in one channel. To reset one member, open them from <a class="link" href="/dashboard/{{ guild.id }}/members">Members</a>.</p>
+  <form method="post" class="form">
+    {{ ui.csrf_field() }}
+    <input type="hidden" name="action" value="reset_channel">
+    {{ ui.channel_select("reset-channel-in", reset_groups, "Pick a channel", needed=True) }}
+    {{ ui.confirm("reset-channel-confirm", "I understand this deletes everyone's counts in that channel.") }}
+    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Reset channel</button></div>
+  </form>
+</section>
+
+<section class="panel panel--danger" aria-labelledby="reanalyze-all-title">
+  <h2 id="reanalyze-all-title">Re-analyze everyone</h2>
+  <p>Clears every member's counts (settings, keywords and voice time stay) so <code>/analyze_chat whole_server</code> can rebuild the full history without counting anything twice. The busiest hours on the Analytics page start again from new messages.</p>
+  <form method="post" class="form">
+    {{ ui.csrf_field() }}
+    <input type="hidden" name="action" value="reanalyze_all">
+    {{ ui.confirm("reanalyze-all-confirm", "I understand every member's counts are cleared until the analysis runs.") }}
+    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Clear and allow re-analysis</button></div>
+  </form>
+</section>
+
+{% if tracking %}
+  <section class="panel panel--danger" aria-labelledby="off-title">
+    <h2 id="off-title">Turn off tracking</h2>
+    <p>New messages stop being counted and your channel lists are cleared. Existing stats stay.</p>
+    <form method="post" class="form">
+      {{ ui.csrf_field() }}
+      <input type="hidden" name="action" value="tracking_off">
+      {{ ui.confirm("off-confirm", "Turn off tracking in this server.") }}
+      <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Turn off tracking</button></div>
+    </form>
+  </section>
+{% endif %}
+
+<section class="panel panel--danger" aria-labelledby="wipe-title">
+  <h2 id="wipe-title">Reset everything</h2>
+  <p>Choose what to delete. It can't be undone.</p>
+  <form method="post" class="form">
+    {{ ui.csrf_field() }}
+    <input type="hidden" name="action" value="reset_server">
+    <fieldset class="choices">
+      <legend class="sr-only">What to delete</legend>
+      <label class="choice">
+        <input type="radio" name="what" value="stats" required>
+        <span><b>Stats and settings</b>Every member's counts and voice time, who has been analyzed, the tracked and ignored channels, the keyword list and its rules, every other counting and display setting, the server banner's settings and the numbers on the Analytics page. The swear jar stays.</span>
+      </label>
+      <label class="choice">
+        <input type="radio" name="what" value="jar" required>
+        <span><b>Swear jar</b>Its settings, word list, channel rules, goal, balances, fines and swear counts. Stats and tracking stay.</span>
+      </label>
+      <label class="choice">
+        <input type="radio" name="what" value="both" required>
+        <span><b>Both</b>Everything above.</span>
+      </label>
+    </fieldset>
+    {{ ui.confirm("wipe-confirm", "I understand the one I pick deletes that data for this server for good.") }}
+    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Reset</button></div>
+  </form>
+</section>
+{% endblock %}

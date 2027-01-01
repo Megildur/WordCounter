@@ -4,8 +4,10 @@ from __future__ import annotations
 import logging
 import discord
 from discord.ext import commands
-from cogs.utils.components import SUCCESS_COLOR, WARNING_COLOR, create_v2_view, error_view, is_member_timed_out
+from cogs.utils.allowed_guilds import CHANGING_COMMANDS, STILL_CHANGING, is_allowed_admin
+from cogs.utils.components import SUCCESS_COLOR, WARNING_COLOR, create_v2_view, error_view
 from cogs.utils.config import ALLOWED_GUILD_IDS
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -15,35 +17,67 @@ class QuickSync(commands.Cog):
         self.bot = bot
 
     @commands.command(name="quicksync", hidden=True)
-    async def quicksync(self, ctx: commands.Context) -> None:
+    async def quicksync(self, ctx: commands.Context, *, extra: str = "") -> None:
         # A hidden command stays quiet unless the member is an active Administrator in an allowed server.
-        if not (
-            isinstance(ctx.author, discord.Member)
-            and ctx.author.guild_permissions.administrator
-            and not is_member_timed_out(ctx.author)
-        ):
+        if ctx.guild is None or not is_allowed_admin(ctx.author, ctx.guild.id):
             return
-        if not ALLOWED_GUILD_IDS or ctx.guild is None or ctx.guild.id not in ALLOWED_GUILD_IDS:
+        if ctx.guild.me is not None:
+            perms = ctx.channel.permissions_for(ctx.guild.me)
+            if not (perms.send_messages_in_threads if isinstance(ctx.channel, discord.Thread) else perms.send_messages):
+                return
+        if extra:
+            await self._answer(
+                ctx,
+                error_view(
+                    "Quicksync takes no options. It only syncs the /owner commands to the allowed servers; use `/owner sync` for the rest.",
+                    title="Nothing was synced",
+                ),
+            )
             return
-        if ctx.guild.me is not None and not ctx.channel.permissions_for(ctx.guild.me).send_messages:
+        if CHANGING_COMMANDS.locked():
+            await self._answer(ctx, create_v2_view("Nothing was synced", STILL_CHANGING, color=WARNING_COLOR))
             return
+        async with CHANGING_COMMANDS:
+            await self._sync(ctx)
 
+    async def _sync(self, ctx: commands.Context) -> None:
+        """Syncs every allowed server, continuing past per-server failures even if the status card can't be sent, and reports how many succeeded."""
         count = len(ALLOWED_GUILD_IDS)
-        status = await ctx.send(
-            view=create_v2_view("Syncing commands", f"Syncing to {count} allowed server(s).", color=WARNING_COLOR),
-            allowed_mentions=discord.AllowedMentions.none(),
+        servers = f"{count} allowed server{'' if count == 1 else 's'}"
+        status = await self._answer(
+            ctx, create_v2_view("Syncing commands", f"Syncing to {servers}.", color=WARNING_COLOR)
         )
-        try:
-            # A guild sync only sends the commands registered to that guild, the /owner group. Global commands are synced with /owner sync.
-            for guild_id in ALLOWED_GUILD_IDS:
+        synced = 0
+        for guild_id in ALLOWED_GUILD_IDS:
+            try:
+                # A guild sync only sends the commands registered to that guild, the /owner group. Global commands are synced with /owner sync.
                 await self.bot.tree.sync(guild=discord.Object(id=guild_id))
-        except Exception:
-            log.exception("Quicksync failed")
-            await status.edit(view=error_view("Sync failed. The error is in the log."))
-            return
-        await status.edit(
-            view=create_v2_view("Commands synced", f"Synced to {count} allowed server(s).", color=SUCCESS_COLOR)
-        )
+                synced += 1
+            except Exception:
+                log.exception("Quicksync failed for server %s", guild_id)
+        if synced == count:
+            view = create_v2_view("Commands synced", f"Synced to {servers}.", color=SUCCESS_COLOR)
+        elif synced:
+            view = create_v2_view(
+                "Some servers failed",
+                f"Synced to {synced} of {servers}. The error is in the log.",
+                color=WARNING_COLOR,
+            )
+        else:
+            view = error_view("Sync failed. The error is in the log.")
+        if status is not None:
+            try:
+                await status.edit(view=view)
+            except DISCORD_REST_ERRORS:
+                log.warning("Quicksync could not show its result", exc_info=True)
+
+    async def _answer(self, ctx: commands.Context, view: discord.ui.LayoutView) -> discord.Message | None:
+        """Sends a card to the channel. Returns None when it didn't go out."""
+        try:
+            return await ctx.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+        except DISCORD_REST_ERRORS:
+            log.warning("Quicksync could not answer", exc_info=True)
+            return None
 
 
 async def setup(bot: commands.Bot) -> None:

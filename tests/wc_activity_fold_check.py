@@ -7,13 +7,13 @@ Random batches (additions, subtractions, mixed, zeros, rows that don't exist yet
 import asyncio
 import os
 import random
-import re
 import sqlite3
 import sys
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from fake_mysql import translate  # noqa: E402
+from wc_sqlite_db import sqlite_table  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 
 FAILS = []
@@ -31,9 +31,8 @@ class Session:
         self.conn.create_function("GREATEST", -1, max)
         self.statements = 0
         for statement in D.SCHEMA:
-            plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, ""))
-            if "monthly_user_stats" in plain or "CREATE TABLE IF NOT EXISTS counters" in plain:
-                self.conn.execute(translate(plain))
+            if D.CREATED_TABLE.match(statement).group(1) in ("monthly_user_stats", "counters"):
+                self.conn.execute(sqlite_table(statement))
 
     async def execute(self, sql, args=()):
         self.statements += 1

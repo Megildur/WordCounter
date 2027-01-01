@@ -15,14 +15,15 @@ from collections.abc import Sequence
 
 from asyncmy import errors
 
+from cogs.utils import resilience
+
 Statement = tuple[str, Sequence[Any]]
 
-# A quarter of the host's 16 MB max_allowed_packet, so a row's estimated size (its repr) can be far off and still fit.
+# A quarter of the host's 16 MB max_allowed_packet, which leaves room for one row that is bigger than this by itself.
 MAX_BYTES = 4_000_000
 
-# Errors that indicate the underlying MySQL socket/protocol state is no longer safe to reuse.
-_BROKEN_MYSQL = (errors.OperationalError, errors.InterfaceError, errors.InternalError)
-_COMMANDS_OUT_OF_SYNC = 2014
+# The numbers MySQL's own client library uses: the connection failed, was lost (2006, 2013) or is out of step (2014). The server's refusals of a statement are below and above them.
+_CLIENT_ERRORS = range(2000, 3000)
 
 
 def plain(value: Any) -> Any:
@@ -36,14 +37,25 @@ def _row(row: Sequence[Any]) -> tuple:
     return tuple(plain(value) for value in row)
 
 
+def connection_lost(error: BaseException) -> bool:
+    """Whether `error` says the connection is gone or out of step, as opposed to the server refusing one statement on a connection that still works.
+
+    asyncmy raises OperationalError for both: for a lost connection, and for every refusal it has no class of its own for (a deadlock, a lock waited for too long, an index that exists already, a number out of range), so only the error's number tells them apart.
+    """
+    if not isinstance(error, errors.MySQLError):
+        return isinstance(error, (ConnectionError, TimeoutError, EOFError))
+    if isinstance(error, (errors.InterfaceError, errors.InternalError)):
+        return True
+    code = error.args[0] if error.args and isinstance(error.args[0], int) else None
+    if code is None:
+        return isinstance(error, errors.OperationalError)
+    return code in _CLIENT_ERRORS or code in resilience.DATABASE_GONE_CODES
+
+
 def must_close_connection(cursor: Any, error: BaseException) -> bool:
-    """True when an interrupted multi-statement query may have left unread packets or broken protocol state on the socket."""
-    if not isinstance(error, Exception):
+    """True when `error` ended a query in a way that may have left unread packets or broken protocol state on the socket. After a plain refusal the connection is kept, and the block it ran in rolls back on it."""
+    if not isinstance(error, Exception) or connection_lost(error):
         return True
-    if isinstance(error, _BROKEN_MYSQL):
-        return True
-    if isinstance(error, errors.ProgrammingError):
-        return bool(error.args and error.args[0] == _COMMANDS_OUT_OF_SYNC)
     if isinstance(error, errors.MySQLError):
         # MySQL stops executing further statements in a multi-statement query after an ERR packet, so only close if unread results remain.
         return bool(getattr(getattr(cursor, "_result", None), "has_next", False))
@@ -51,13 +63,13 @@ def must_close_connection(cursor: Any, error: BaseException) -> bool:
 
 
 def connection_closed(connection: Any) -> bool:
-    """Whether `connection` can't be used any more: closed (asyncmy's `connected` is False after close(), a cancelled or timed-out read, or a failed write) or its socket already gone (`_stream_broken`: a server that hung up leaves `connected` True until the next write fails). Botzilla has no twin: its modules borrow connections only through `pool.acquire()`, and asyncmy's pool checks a connection before handing it out."""
+    """Returns True if `connection` is no longer usable: closed (`connected` is False after close, cancel, timeout or write failure) or broken at the socket (`_stream_broken`, where a server hangup leaves `connected` True until the next write)."""
     return not getattr(connection, "connected", True) or bool(getattr(connection, "_stream_broken", False))
 
 
 def close_connection(cursor: Any) -> None:
     """Closes the cursor's underlying connection so the pool discards it instead of handing out a desynchronized socket."""
-    conn = getattr(cursor, "connection", None) or getattr(cursor, "_connection", None)
+    conn = getattr(cursor, "connection", None)
     close = getattr(conn, "close", None)
     if callable(close):
         try:
@@ -67,11 +79,11 @@ def close_connection(cursor: Any) -> None:
 
 
 def _one_row(mark: str) -> re.Pattern[str]:
-    """An INSERT or REPLACE whose one VALUES group is all `mark` placeholders, with what comes after it (ON DUPLICATE KEY UPDATE): the shape asyncmy's executemany folds into one statement."""
-    m = re.escape(mark)
-    return re.compile(
-        r"^(\s*(?:INSERT|REPLACE)\b.+?\bVALUES\s*)(\(\s*%s(?:\s*,\s*%s)*\s*\))(.*)$" % (m, m), re.IGNORECASE | re.DOTALL
-    )
+    """An INSERT or REPLACE whose one VALUES group is `mark` placeholders, at least one, with NULL or plain numbers among them, and what comes after it (ON DUPLICATE KEY UPDATE). Such a group can be repeated for every row."""
+    place = re.escape(mark)
+    literal = r"(?:NULL|-?\d+(?:\.\d+)?)"
+    group = rf"\(\s*(?:{literal}\s*,\s*)*{place}(?:\s*,\s*(?:{place}|{literal}))*\s*\)"
+    return re.compile(rf"^(\s*(?:INSERT|REPLACE)\b.+?\bVALUES\s*)({group})(.*)$", re.IGNORECASE | re.DOTALL)
 
 
 _ONE_ROW = {"%s": _one_row("%s"), "?": _one_row("?")}
@@ -92,8 +104,19 @@ class Outcome:
     lastrowid: int
 
 
+def _most_bytes(value: Any) -> int:
+    """The most bytes `value` can take in a query. The driver puts text in quotes with at most one backslash for each character it escapes, and writes bytes as two hex digits each; the longest of the rest is a date with its time, or a Decimal of all its digits."""
+    if isinstance(value, str):
+        return len(value.encode("utf-8")) * 2 + 2
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) * 2 + 12
+    if isinstance(value, decimal.Decimal):
+        return len(str(value)) + 2
+    return 32
+
+
 def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> list[Statement]:
-    """The statements that write `rows` with `sql` (placeholders written as `mark`: MySQL's `%s`, or the `?` the rest of the code writes): multi-row statements of at most about MAX_BYTES each when `sql` is an INSERT of one VALUES group, as executemany sends it, or one statement a row otherwise."""
+    """Expands `(sql, rows)` into batched statements capped at `MAX_BYTES`: multi-row INSERTs for single-VALUES inserts (`_one_row`), or one statement per row otherwise. Only a single row larger than `MAX_BYTES` exceeds the cap, in its own statement."""
     rows = [tuple(row) for row in rows]
     match = _ONE_ROW[mark].match(sql)
     if not rows or match is None or mark in match.group(3):
@@ -101,14 +124,15 @@ def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> list
     head, group, tail = match.groups()
     statements: list[Statement] = []
     chunk: list[tuple] = []
-    size = 0
+    around = len((head + tail).encode("utf-8"))
+    size = around
     for row in rows:
-        cost = len(repr(row)) + len(group)
+        cost = sum(map(_most_bytes, row)) + len(group) + 2
         if chunk and size + cost > MAX_BYTES:
             statements.append(
                 (head + ", ".join([group] * len(chunk)) + tail, tuple(value for one in chunk for value in one))
             )
-            chunk, size = [], 0
+            chunk, size = [], around
         chunk.append(row)
         size += cost
     statements.append((head + ", ".join([group] * len(chunk)) + tail, tuple(value for one in chunk for value in one)))

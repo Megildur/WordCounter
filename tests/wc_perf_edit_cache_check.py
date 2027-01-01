@@ -9,6 +9,7 @@ import types
 sys.path.insert(0, os.getcwd())
 from cogs import counter as C
 from cogs.utils import database as D
+from cogs.utils.list_history import ListHistory
 from cogs.utils.rules import ServerRules
 
 FAILS = []
@@ -43,9 +44,12 @@ async def test_on_message_edit_early_return() -> None:
             calls["tracked"] += 1
             return {20}, set()
 
-        async def get_member_coverage(self, guild_id, user_id):
+        async def get_kept_history(self, guild_id):
             calls["coverage"] += 1
-            return [(0, None)], {}, False, None
+            return [(0, None)], {}, ListHistory()
+
+        def counting_since(self):
+            return 0
 
         async def get_keywords(self, guild_id):
             calls["keywords"] += 1

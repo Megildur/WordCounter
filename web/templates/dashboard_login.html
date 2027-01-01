@@ -1,0 +1,25 @@
+{# The dashboard for someone who isn't logged in. It has the dashboard's own title, picture and preview, which name no server and no person. #}
+{% extends "dashboard.html" %}
+{% block robots %}<meta name="robots" content="noindex, nofollow">{% endblock %}
+
+{% block content %}
+<div class="page">
+  <div class="wrap wrap--mid">
+    <header class="page-head">
+      <p class="eyebrow">Dashboard</p>
+      <h1 class="page-title display">Log in to see your stats</h1>
+      <p class="page-lede">
+        See your own counts in every server you share with WordCounter. In servers where you have Manage Server, you also get the leaderboards, every member's stats, the server's analytics, the settings and the swear jar.
+      </p>
+      <div class="hero__actions">
+        <a href="/login?next=/dashboard" class="btn btn--lg btn--primary">
+          <svg class="icon" aria-hidden="true"><use href="#i-discord"/></svg>
+          <span>Log in with Discord</span>
+        </a>
+        <a href="/commands" class="btn btn--lg btn--ghost">Browse the commands</a>
+      </div>
+    </header>
+    <p class="form-hint">Discord tells WordCounter who you are and which servers you can add it to. The <a class="link" href="/privacy">Privacy Policy</a> says what a login keeps.</p>
+  </div>
+</div>
+{% endblock %}

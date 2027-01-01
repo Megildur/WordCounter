@@ -17,6 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
+os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
 from web import auth, core  # noqa: E402
@@ -75,10 +76,11 @@ async def main() -> None:
         body = await resp.text()
         check(resp.status == 500, f"unhandled exception returns 500 ({resp.status})")
         check(
-            "Something went wrong" in body
-            and "WordCounter couldn&#39;t load this page right now" not in body
-            or "Something went wrong" in body,
-            "500 returns themed HTML error page",
+            body.lower().startswith("<!doctype html>")
+            and "Something went wrong" in body
+            and "WordCounter couldn&#39;t load this page right now" in body
+            and "transient db error" not in body,
+            "500 returns the themed HTML error page, without the error's own words",
         )
         for header, expected in core.SECURITY_HEADERS.items():
             check(resp.headers.get(header) == expected, f"500 carries {header}")
@@ -86,7 +88,7 @@ async def main() -> None:
         check(resp.headers.get("X-Robots-Tag") == "noindex, nofollow", "500 sets X-Robots-Tag: noindex, nofollow")
 
         # 2. Unhandled 500 when template rendering itself fails still returns 500 with SECURITY_HEADERS + no-store
-        with mock.patch.object(core, "error_page", side_effect=RuntimeError("template boom")):
+        with mock.patch.object(core, "render", side_effect=RuntimeError("template boom")):
             resp = await client.get("/test-boom")
             check(resp.status == 500, f"fallback plain 500 returns 500 ({resp.status})")
             check(resp.headers.get("Cache-Control") == "no-store", "fallback 500 sets Cache-Control: no-store")
@@ -177,10 +179,10 @@ async def main() -> None:
         asked = down.db.web_session_user.await_count
         resp = await client3.get("/dashboard", allow_redirects=False)
         check(
-            resp.status == 302
-            and resp.headers.get("Location", "").startswith("/login")
+            resp.status == 200
+            and 'href="/login?next=/dashboard"' in await resp.text()
             and down.db.web_session_user.await_count == asked,
-            f"/dashboard without a cookie still goes to /login and the database isn't asked ({resp.status})",
+            f"/dashboard without a cookie still shows its login button and the database isn't asked ({resp.status})",
         )
 
     # 5. asyncio.CancelledError propagates instead of being swallowed into a 500
@@ -188,7 +190,7 @@ async def main() -> None:
         method="GET",
         path="/cancelled",
         path_qs="/cancelled",
-        url=types.SimpleNamespace(host="localhost"),
+        host="localhost",
         headers={},
         cookies={},
         remote="127.0.0.1",

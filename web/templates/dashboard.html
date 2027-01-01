@@ -5,15 +5,15 @@
 {% block og_title %}WordCounter dashboard{% endblock %}
 {% block og_image %}{{ site_url }}/static/img/social/dashboard.png?v={{ social_version }}{% endblock %}
 {% block og_image_alt %}WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Your stats in every server{% endblock %}
-{% block robots %}<meta name="robots" content="noindex">{% endblock %}
+{% block robots %}<meta name="robots" content="noindex, nofollow">{% endblock %}
 
 {% block content %}
 <div class="page">
   <div class="wrap wrap--mid">
     <section class="account" aria-label="Your account">
-      <img src="{{ user.avatar_url }}" alt="" width="56" height="56">
+      {{ cdn_picture(user.avatar_url, 56, animated=True) }}
       <div class="account__who">
-        <p class="account__name">{{ user.name }}</p>
+        <p class="account__name"><bdi>{{ user.name }}</bdi></p>
         <p class="account__meta">@{{ user.username }} &middot; ID <code>{{ user.id }}</code> &middot; Signed in with Discord</p>
       </div>
       <form method="post" action="/logout" class="inline-form">
@@ -52,7 +52,7 @@
           {% for g in servers %}
             <li class="server">
               {{ ui.server_icon(g) }}
-              <span class="server__name"><a href="/dashboard/{{ g.id }}">{{ g.name }}</a></span>
+              <span class="server__name"><a href="/dashboard/{{ g.id }}"><bdi>{{ g.name }}</bdi></a></span>
               {% if g.manager %}<span class="tag tag--accent">You manage this</span>{% endif %}
             </li>
           {% endfor %}
@@ -61,14 +61,14 @@
     {% endif %}
 
     {% if invitable %}
-      <section class="{{ 'section-gap' if servers }}" aria-labelledby="add-title">
+      <section {% if servers or owner_page %}class="section-gap" {% endif %}aria-labelledby="add-title">
         <h2 id="add-title" class="subhead display">Add WordCounter</h2>
         <ul class="servers">
           {% for g in invitable %}
             <li class="server">
               {{ ui.server_icon(g) }}
-              <span class="server__name">{{ g.name }}</span>
-              <a href="{{ g.invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--sm btn--primary">Add to server</a>
+              <span class="server__name"><bdi>{{ g.name }}</bdi></span>
+              <a href="{{ g.invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--sm btn--primary">Add to server<span class="sr-only">: <bdi>{{ g.name }}</bdi></span>{{ ui.new_tab() }}</a>
             </li>
           {% endfor %}
         </ul>
@@ -87,16 +87,16 @@
           {% endif %}
         </div>
         <div class="callout__actions">
-          {% if not loaded %}<a href="/login?next=/dashboard&amp;force=1" class="btn btn--primary">Load my servers</a>{% endif %}
-          <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn {{ 'btn--primary' if loaded else 'btn--ghost' }}">Add WordCounter</a>
+          {% if not loaded %}<a href="/login?next=/dashboard&amp;refresh=1" class="btn btn--primary">Load my servers</a>{% endif %}
+          <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn {{ 'btn--primary' if loaded else 'btn--ghost' }}">Add WordCounter{{ ui.new_tab() }}</a>
         </div>
       </div>
     {% endif %}
 
     {% if loaded %}
-      <p class="servers__note">Added WordCounter somewhere just now? <a href="/login?next=/dashboard&amp;force=1">Refresh the list</a>. Discord's server list is read when you sign in and kept in memory for an hour.</p>
+      <p class="servers__note">Added WordCounter somewhere just now? <a href="/login?next=/dashboard&amp;refresh=1">Refresh the list</a>. Discord's server list is read when you sign in and kept in memory for an hour.</p>
     {% elif servers %}
-      <p class="servers__note">The servers you manage that don't have WordCounter yet aren't shown. <a href="/login?next=/dashboard&amp;force=1">Load my servers</a>.</p>
+      <p class="servers__note">The servers you manage that don't have WordCounter yet aren't shown. <a href="/login?next=/dashboard&amp;refresh=1">Load my servers</a>.</p>
     {% endif %}
   </div>
 </div>

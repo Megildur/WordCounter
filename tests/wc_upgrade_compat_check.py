@@ -11,6 +11,7 @@ import random
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, UTC
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,8 +20,9 @@ import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import plain_counts  # noqa: E402
 from fake_mysql import translate  # noqa: E402
-from wc_sqlite_db import Block  # noqa: E402
+from wc_sqlite_db import Block, sqlite_table  # noqa: E402
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
@@ -28,6 +30,7 @@ from cogs.utils import lookup as L  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils.components import TEXT_BUDGET  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
+from cogs.utils.list_history import LIST_HISTORY_SCHEMA  # noqa: E402
 from cogs.utils.stored_data import META_SCHEMA  # noqa: E402
 
 FAILS = []
@@ -77,10 +80,6 @@ def check(cond, msg):
         FAILS.append(msg)
 
 
-def plain(statement):
-    return translate(re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, "")))
-
-
 def old_database():
     """A database as the last version left it: every table it had, the keyword table without its rule columns, and none of the new tables."""
     conn = sqlite3.connect(":memory:")
@@ -102,7 +101,7 @@ def old_database():
         if name == "keyword":
             conn.execute(OLD_KEYWORD)
         elif name not in new_tables:
-            conn.execute(plain(statement))
+            conn.execute(sqlite_table(statement))
     # Old data: two servers that counted, one with keywords, one that only tracked channels.
     conn.executemany(
         "INSERT INTO keyword (guild_id, keyword) VALUES (?, ?)",
@@ -132,9 +131,10 @@ def old_database():
     # What start-up does to it: the new tables, then the columns ADDED_COLUMNS lists for tables that were already there.
     for statement in D.SCHEMA:
         if D.CREATED_TABLE.match(statement).group(1) in new_tables:
-            conn.execute(plain(statement))
-    for statement in (*META_SCHEMA, *D.BANNER_SCHEMA):
-        conn.execute(plain(statement))
+            conn.execute(sqlite_table(statement))
+    for statement in (*META_SCHEMA, *D.BANNER_SCHEMA, *D.JAR_SCHEMA, *LIST_HISTORY_SCHEMA):
+        conn.execute(sqlite_table(statement))
+    conn.executescript("CREATE TEMP TABLE DUAL (x); INSERT INTO DUAL VALUES (1);")
     added = 0
     for table, column, definition in D.ADDED_COLUMNS:
         present = {row[1] for row in conn.execute(f"PRAGMA table_info(`{table}`)")}
@@ -200,7 +200,7 @@ async def old_data(db, conn, added):
     differ = 0
     for _ in range(2000):
         text = " ".join(rng.choice(pieces) for _ in range(rng.randint(0, 12)))
-        old = MessageStats.measure(text, 1, old_words)
+        old = plain_counts.measure(text, 1, old_words)
         new = rules.measure(text, 1, 0, place, R.Author(10))
         if (old.words, old.messages, old.attachments, old.emojis, old.keywords) != (
             new.words,
@@ -353,9 +353,10 @@ async def settings_panel(db):
         f"the overview with the note fits ({count_components(top)} components, {len(text)} characters)",
     )
     check(
-        {"Data & resets", "Got it, hide this"} <= set(buttons(menu)),
-        "the note offers Data & resets and a way to hide it",
+        "Got it, hide this" in buttons(menu) and "open **Data & Reset Tools**" in text,
+        "the note has a way to hide it, and names the section to open",
     )
+    check(any(label == "Data & Reset Tools" for _, label, _ in menu.sections), "as the menu above it does")
     menu.active_tab = "counted"
     menu.build_ui()
     check("WordCounter has changed a lot" not in text_of(menu.children[0]), "the note is only on the overview")
@@ -363,7 +364,7 @@ async def settings_panel(db):
     menu.status_banner = None
     menu.build_ui()
     await buttons(menu)["Got it, hide this"].callback(interaction())
-    text = text_of(menu.children[0])
+    text = text_of(menu.current.children[0])
     check(
         not (await db.get_rules(1)).settings.update_notice
         and "WordCounter has changed a lot" not in text
@@ -475,23 +476,36 @@ async def after_any_command(db, conn):
         first.followup.send.call_count + second.followup.send.call_count == 1,
         "two commands finishing at once send it once",
     )
-    view = UpdateNoteView(SimpleNamespace(db=db))
+    sent = first.followup.send if first.followup.send.called else second.followup.send
+    check(
+        sent.call_args.kwargs.get("wait") is True
+        and sent.call_args.kwargs["view"].message is sent.return_value
+        and sent.call_args.kwargs["view"].author_id == 38,
+        "the note keeps the message it is on, to grey its button out when nobody presses it",
+    )
+    view = UpdateNoteView(SimpleNamespace(db=db), 35)
+
+    async def hide(inter):
+        """What discord.py does with a press on the button."""
+        if await view.interaction_check(inter):
+            await buttons(view)["Got it, hide this"].callback(inter)
+
     shown = text_of(view.children[0])
     check(
         "WordCounter has changed a lot" in shown and "in `/settings`" in shown and "Only you can see this" in shown,
-        "the note says where Data & resets is",
+        "the note says where to allow a re-analysis",
     )
     inter, _ = used(3, 35, manager=False)
-    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
-    await buttons(view)["Got it, hide this"].callback(inter)
+    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False)
+    await hide(inter)
     check(
         (await db.get_rules(3)).settings.update_notice and inter.response.send_message.called,
         "hiding it needs Manage Server",
     )
     inter, _ = used(3, 35)
-    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
-    inter.edit_original_response = AsyncMock()
-    await buttons(view)["Got it, hide this"].callback(inter)
+    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False)
+    inter.edit_original_response, inter.message = AsyncMock(), None
+    await hide(inter)
     check(
         not (await db.get_rules(3)).settings.update_notice and "Hidden" in text_of(view.children[0]),
         "a manager hides it for the whole server",
@@ -538,7 +552,7 @@ async def reanalysis_hides_note(db, conn):
     note_on(6)
     await db.reset_counts(6, user_id=1)
     check((await db.get_rules(6)).settings.update_notice_reset == 0, "resetting one member isn't a server-wide reset")
-    early = await run(6)
+    early = time.time()
     await asyncio.sleep(0.01)
     await db.allow_reanalysis(6)
     rules = (await db.get_rules(6)).settings
@@ -551,6 +565,7 @@ async def reanalysis_hides_note(db, conn):
         (await db.get_rules(6)).settings.update_notice_reset == rules.update_notice_reset,
         "a settings save keeps the noted reset",
     )
+    await run(6)
     check(
         await finish(6, early) and (await db.get_rules(6)).settings.update_notice,
         "a whole-server run that began before the reset doesn't hide it",
@@ -616,7 +631,7 @@ async def reanalysis_hides_note(db, conn):
         'reanalysis_since=record["started_at"] if record["kind"] == "server" else None' in source,
         "/analyze_chat passes the start of whole-server runs only",
     )
-    shown = text_of(UpdateNoteView(SimpleNamespace(db=db)).children[0])
+    shown = text_of(UpdateNoteView(SimpleNamespace(db=db), 35).children[0])
     check("this note hides itself" in shown, "the note says a finished re-analysis hides it")
 
 
@@ -643,9 +658,9 @@ async def analysis_days(db):
     )
     async with db._flush_lock:
         async with db.db_session:
-            await db._write_results(7, {20: tally.activity})
+            await db._write_results(db.db, 7, {20: tally.activity})
             # An activity from before daily counts (two parts) is still saved.
-            await db._write_results(7, {21: (other.monthly, other.monthly_keywords)})
+            await db._write_results(db.db, 7, {21: (other.monthly, other.monthly_keywords)})
             await db.db.commit()
     today = await L.run(db, L.Query(7, timeframe="7d"))
     check(today.total == 12, f"a re-analysis fills the last 7 days ({today.total})")
@@ -681,7 +696,7 @@ async def analysis_days(db):
     )
     async with db._flush_lock:
         async with db.db_session:
-            await db._write_results(7, flushed)
+            await db._write_results(db.db, 7, flushed)
             await db.db.commit()
     check(
         (await L.run(db, L.Query(7, "kw:bruh", user_id=30))).total == 3,

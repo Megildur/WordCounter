@@ -2,7 +2,7 @@ r"""Checks for WordCounter Swear Jar dashboard hardening (WC 4.2.1, 4.2.2, 4.2.4
 - Unassignable roles displayed and preserved on save (not silently wiped)
 - Goal announcement edits (`goal_update`) preserve progress, check channel-level mention_everyone, and reject unpostable channels
 - Replacing an active goal with progress (`goal_set`) requires confirmation
-- Analysis-busy parity on `/swearjar` and `/members/{id}` (`running` vs `busy`)
+- Analysis-busy parity on `/swearjar` and `/members/{id}` (running or saved)
 - Unknown `action` redirects with `msg=bad_action` and skips `refresh_jar()`
 - `?lang=` tab preservation across non-word forms
 
@@ -24,8 +24,11 @@ from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
+os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
+from cogs.utils.database import AnalysisBusy  # noqa: E402
+from cogs.utils.server_settings import AnalysisState  # noqa: E402
 from web import auth, dashboard, swearjar  # noqa: E402
 
 FAILS = []
@@ -48,6 +51,7 @@ class FakeRole:
         self._default = default
         self.members = list(members or [])
         self.permissions = perms or discord.Permissions.none()
+        self.guild = types.SimpleNamespace(default_role=None)
         self.mention = f"<@&{rid}>"
 
     def is_default(self) -> bool:
@@ -73,7 +77,7 @@ class FakeTextChannel(discord.TextChannel):
         self._perms_map = perms_map
 
     def permissions_for(self, member):
-        return self._perms_map.get(member.id, discord.Permissions.none())
+        return self._perms_map.get(member.id, discord.Permissions(view_channel=True))
 
 
 def make_member(uid: int, name: str, top_role: FakeRole, guild_perms: discord.Permissions, owner: bool = False):
@@ -107,6 +111,8 @@ class FakeGuild:
         self._roles = {r.id: r for r in roles}
         self._channels = {c.id: c for c in channels}
         self.members = list(self._members.values())
+        for item in (*channels, *self.members):
+            item.guild = self
 
     def get_member(self, uid: int):
         return self._members.get(uid)
@@ -161,8 +167,7 @@ async def main() -> None:
     )
 
     state = {
-        "running": False,
-        "busy": False,
+        "analysis": AnalysisState(running=False),
         "settings": {
             "enabled": 1,
             "delete_mode": 0,
@@ -174,8 +179,8 @@ async def main() -> None:
             "tier1": 1,
             "tier2": 2,
             "tier3": 4,
-            "lang_en": 1,
-            "lang_pl": 0,
+            "english": 1,
+            "polish": 0,
             "skip_age_restricted": 1,
             "potty_role_id": high_role.id,
             "clean_role_id": None,
@@ -192,46 +197,80 @@ async def main() -> None:
     }
 
     sessions = {}
-    jar_update = mock.AsyncMock()
+    jar_set_roles = mock.AsyncMock()
     jar_update_goal = mock.AsyncMock()
     jar_set_goal = mock.AsyncMock()
-    jar_reset_members = mock.AsyncMock()
-    reset_counts = mock.AsyncMock()
+
+    async def fake_reset(*_args, before):
+        before()
+
+    async def fake_counts_reset(*_args, before):
+        if state["analysis"].refuses_counts:
+            raise AnalysisBusy("a run is saved")
+        before()
+
+    # As the database's own do: a saved run (of the whole server here) refuses a counts reset and not a jar's, and `before` is called once the reset is sure to go ahead.
+    jar_reset_members = mock.AsyncMock(side_effect=fake_reset)
+    reset_counts = mock.AsyncMock(side_effect=fake_counts_reset)
 
     db = types.SimpleNamespace(
         web_session_user=mock.AsyncMock(side_effect=lambda sh: sessions.get(sh)),
         web_servers=lambda uid: [],
         jar_settings=mock.AsyncMock(side_effect=lambda gid: dict(state["settings"])),
-        jar_word_overrides=mock.AsyncMock(return_value=[]),
-        jar_channel_rules=mock.AsyncMock(return_value={}),
+        jar_bundle=mock.AsyncMock(
+            side_effect=lambda gid, **parts: {
+                "settings": dict(state["settings"]),
+                "overrides": [],
+                "rules": {},
+                "goal": dict(state["goal"]) if state["goal"] else None,
+                "analysis": state["analysis"].saved,
+                "watched": {1},
+                "ignored": set(),
+            }
+        ),
         jar_goal=mock.AsyncMock(side_effect=lambda gid: dict(state["goal"]) if state["goal"] else None),
-        jar_update=jar_update,
+        jar_lookup=mock.AsyncMock(
+            side_effect=lambda gid, goal: {"settings": dict(state["settings"]), "goal": dict(state["goal"])}
+        ),
+        jar_set_roles=jar_set_roles,
         jar_update_goal=jar_update_goal,
         jar_set_goal=jar_set_goal,
         jar_reset_members=jar_reset_members,
-        jar_member=mock.AsyncMock(
-            return_value={
-                "swears": 3,
-                "fines": 4,
-                "balance": -4,
-                "streak": 1,
-                "best_streak": 2,
-                "week_fines": 2,
-                "spam_until": 0,
+        dashboard_member_bundle=mock.AsyncMock(
+            side_effect=lambda gid, uid, week, **parts: {
+                "full_stats": (10, 2, 0, 0, []),
+                "months": [],
+                "voice": (0, {}),
+                "keywords": [],
+                "jar_settings": dict(state["settings"]),
+                "jar_member": {
+                    "swears": 3,
+                    "fines": 4,
+                    "balance": -4,
+                    "streak": 1,
+                    "best_streak": 2,
+                    "week_fines": 2,
+                    "spam_until": 0,
+                },
+                "tracking": True,
+                "analyzed": True,
+                "analysis": state["analysis"].saved,
+                "recorded": True,
             }
         ),
         get_guild_tracking_config=mock.AsyncMock(return_value=({1}, set())),
-        get_user_stats_with_monthly=mock.AsyncMock(return_value=((10, 2, 0, 0, []), [], (0, {}))),
-        is_user_analyzed=mock.AsyncMock(return_value=True),
         reset_counts=reset_counts,
-        has_interrupted_analysis=mock.AsyncMock(side_effect=lambda gid: state["busy"] and not state["running"]),
     )
 
     jar_cog = types.SimpleNamespace(
         invalidate=mock.MagicMock(),
         forget=mock.MagicMock(),
         forget_member=mock.MagicMock(),
+        take_clean_role=mock.AsyncMock(),
     )
+
+    def analyze_cog():
+        return types.SimpleNamespace(running_guilds={guild.id: set()} if state["analysis"].running else {})
 
     bot = types.SimpleNamespace(
         application_id=123456,
@@ -240,18 +279,15 @@ async def main() -> None:
         blacklisted=set(),
         db=db,
         get_guild=lambda gid: guild if gid == guild.id else None,
-        get_cog=lambda name: jar_cog if name == "SwearJar" else None,
+        get_cog=lambda name: {"SwearJar": jar_cog, "AnalyzeChat": analyze_cog()}.get(name),
     )
 
     app = wc_web.create_app(bot)
 
     async def fake_analysis_state(_bot, _gid):
-        return state["running"], state["busy"]
+        return state["analysis"]
 
-    with (
-        mock.patch.object(swearjar, "analysis_state", side_effect=fake_analysis_state),
-        mock.patch.object(dashboard, "analysis_state", side_effect=fake_analysis_state),
-    ):
+    with mock.patch.object(dashboard, "analysis_state", side_effect=fake_analysis_state):
         async with TestClient(TestServer(app)) as client:
             base_user = {
                 "id": "42",
@@ -271,7 +307,7 @@ async def main() -> None:
             html = await resp.text()
             check(resp.status == 200, f"GET /swearjar returns 200 (got {resp.status})")
             check(
-                "Current Potty Mouth role: <strong>@HighPotty</strong>" in html,
+                "Current Potty Mouth role: <strong><bdi>@HighPotty</bdi></strong>" in html,
                 "Displays current unassignable Potty Mouth role",
             )
             check("Keep current (@HighPotty)" in html, "Offers Keep current option for unassignable role")
@@ -284,7 +320,7 @@ async def main() -> None:
                 'id="jar-goal-replace-confirm"' in html,
                 "Renders progress-wipe confirmation checkbox for active goal with progress",
             )
-            check("An analysis is running" not in html, "No Busy alert when running=False")
+            check("An analysis is running" not in html, "No Busy notice when no analysis is running")
 
             # Check every POST form on swearjar has a hidden tab input (preserving ?lang=pl except words_add -> yours)
             forms = re.findall(r'<form method="post"[^>]*>.*?</form>', html, flags=re.S)
@@ -296,7 +332,7 @@ async def main() -> None:
             )
 
             # 2. POST roles with keep + clean_role_id preserves potty_role_id
-            jar_update.reset_mock()
+            jar_set_roles.reset_mock()
             resp = await client.post(
                 "/dashboard/1/swearjar",
                 cookies=cookies,
@@ -310,16 +346,16 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                resp.status == 302 and resp.headers["Location"].endswith("msg=roles_saved&lang=pl"),
-                f"roles keep redirects with roles_saved&lang=pl (got {resp.headers.get('Location')})",
+                resp.status == 302 and resp.headers["Location"].endswith("?lang=pl&msg=roles_saved"),
+                f"roles keep redirects with lang=pl&msg=roles_saved (got {resp.headers.get('Location')})",
             )
             check(
-                jar_update.await_count == 1 and jar_update.await_args.kwargs == {"clean_role_id": clean_role.id},
-                f"jar_update preserves potty_role_id on keep (got {jar_update.await_args})",
+                jar_set_roles.await_count == 1 and jar_set_roles.await_args.kwargs == {"clean_role_id": clean_role.id},
+                f"jar_set_roles preserves potty_role_id on keep (got {jar_set_roles.await_args})",
             )
 
             # 3. POST roles omitting potty_role_id also preserves it
-            jar_update.reset_mock()
+            jar_set_roles.reset_mock()
             resp = await client.post(
                 "/dashboard/1/swearjar",
                 cookies=cookies,
@@ -327,12 +363,12 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                jar_update.await_count == 1 and "potty_role_id" not in jar_update.await_args.kwargs,
+                jar_set_roles.await_count == 1 and "potty_role_id" not in jar_set_roles.await_args.kwargs,
                 "Missing potty_role_id preserves existing role",
             )
 
             # 4. POST roles with explicit empty string clears potty_role_id
-            jar_update.reset_mock()
+            jar_set_roles.reset_mock()
             resp = await client.post(
                 "/dashboard/1/swearjar",
                 cookies=cookies,
@@ -340,9 +376,30 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                jar_update.await_count == 1 and jar_update.await_args.kwargs == {"potty_role_id": None},
+                jar_set_roles.await_count == 1 and jar_set_roles.await_args.kwargs == {"potty_role_id": None},
                 "Explicit empty potty_role_id clears role",
             )
+
+            # One role in both places is refused, and shown as the problem it is when it was saved before that.
+            jar_set_roles.return_value = False
+            resp = await client.post(
+                "/dashboard/1/swearjar",
+                cookies=cookies,
+                data={"csrf": csrf, "action": "roles", "potty_role_id": str(clean_role.id)},
+                allow_redirects=False,
+            )
+            jar_set_roles.return_value = True
+            check(
+                resp.status == 400 and "need two different roles" in await resp.text(),
+                f"one role isn't taken twice ({resp.status})",
+            )
+            both = {"potty_role_id": clean_role.id, "clean_role_id": clean_role.id}
+            for column in both:
+                info = swearjar.current_role_info(guild, both, column)
+                check(
+                    info["assignable"] and "two different roles" in (info["problem"] or ""),
+                    f"{column}: a role in both places is a problem, and can still be picked ({info})",
+                )
 
             # 5. POST goal_update updates channel & ping without calling jar_set_goal
             jar_update_goal.reset_mock()
@@ -371,7 +428,7 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=need_mention_everyone" in resp.headers.get("Location", ""),
+                resp.status == 400 and "needs the Mention Everyone permission in #quiet" in await resp.text(),
                 "goal_update enforces channel-level mention_everyone",
             )
             check(jar_update_goal.await_count == 0, "goal_update does not write when channel lacks mention_everyone")
@@ -384,8 +441,8 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=bad_goal_channel" in resp.headers.get("Location", ""),
-                "goal_update rejects unpostable channel with bad_goal_channel",
+                resp.status == 400 and "channel can&#39;t be used" in await resp.text(),
+                "goal_update rejects a channel WordCounter can't post in",
             )
 
             # 8. POST goal_set replacing active goal with progress requires confirm=yes
@@ -397,7 +454,7 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=confirm_needed" in resp.headers.get("Location", ""),
+                resp.status == 400 and "Tick this to go on: Movie night, " in await resp.text(),
                 "goal_set replacing active goal with progress requires confirmation",
             )
             check(jar_set_goal.await_count == 0, "goal_set does not wipe progress without confirmation")
@@ -411,11 +468,15 @@ async def main() -> None:
                     "label": "Pizza",
                     "amount": "50",
                     "channel": str(ch_no_post.id),
+                    "started_at": str(state["goal"]["started_at"]),
                     "confirm": "yes",
                 },
                 allow_redirects=False,
             )
-            check("msg=bad_goal_channel" in resp.headers.get("Location", ""), "goal_set rejects unpostable channel")
+            check(
+                resp.status == 400 and "channel can&#39;t be used" in await resp.text(),
+                "goal_set rejects unpostable channel",
+            )
 
             resp = await client.post(
                 "/dashboard/1/swearjar",
@@ -426,6 +487,7 @@ async def main() -> None:
                     "label": "Pizza",
                     "amount": "50",
                     "channel": str(ch_ok.id),
+                    "started_at": str(state["goal"]["started_at"]),
                     "confirm": "yes",
                 },
                 allow_redirects=False,
@@ -435,33 +497,34 @@ async def main() -> None:
                 "goal_set succeeds with confirm=yes",
             )
 
-            # 9. Running vs interrupted analysis busy parity
-            state["running"] = True
-            state["busy"] = True
+            # 9. A running analysis, and an interrupted one that is saved
+            state["analysis"] = AnalysisState(running=True)
             resp = await client.get("/dashboard/1/swearjar", cookies=cookies)
             html_running = await resp.text()
             check(
                 "An analysis is running in this server" in html_running,
-                "GET /swearjar shows Busy banner when running=True",
+                "GET /swearjar shows the Busy notice while an analysis runs",
             )
             check(
                 'class="btn btn--danger-solid" disabled>Reset the whole jar</button>' in html_running,
-                "GET /swearjar disables jar reset when running=True",
+                "GET /swearjar disables the jar reset while an analysis runs",
             )
 
-            # Interrupted analysis only (running=False, busy=True)
-            state["running"] = False
-            state["busy"] = True
+            state["analysis"] = AnalysisState(running=False, saved="server")
             resp = await client.get("/dashboard/1/members/42", cookies=cookies)
             html_member = await resp.text()
             check(
                 'class="btn btn--danger-solid" disabled>Reset counts</button>' in html_member,
-                "GET /members disables count reset when busy=True",
+                "GET /members disables the counts reset while an analysis is saved",
             )
             check(
                 'class="btn btn--danger-solid" >Reset their swear jar</button>' in html_member
                 or 'class="btn btn--danger-solid">Reset their swear jar</button>' in html_member,
-                "GET /members keeps swear jar reset enabled when running=False even if busy=True",
+                "GET /members keeps the swear jar reset open while the saved analysis is one of the whole server",
+            )
+            check(
+                "Debt</dt>" in html_member and "$1.00" in html_member and "-$1.00" not in html_member,
+                "GET /members shows a debt as the amount owed, without a minus",
             )
 
             jar_cog.forget_member.reset_mock()
@@ -474,7 +537,7 @@ async def main() -> None:
             )
             check(
                 "msg=jar_reset" in resp.headers.get("Location", ""),
-                "POST /members reset_jar allowed during interrupted analysis (running=False, busy=True)",
+                "POST /members reset_jar goes through while an analysis of the whole server is saved",
             )
             check(
                 jar_cog.forget_member.call_count == 2 and jar_reset_members.await_count == 1,
@@ -489,13 +552,12 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=busy" in resp.headers.get("Location", "") and reset_counts.await_count == 0,
-                "POST /members reset_member still blocked during interrupted analysis",
+                "msg=analysis_saved" in resp.headers.get("Location", ""),
+                "POST /members reset_member is refused while an analysis is saved",
             )
 
             # A channel picked for a member's reset that can't be used is refused: passed on as None it would reset the member in the whole server.
-            state["busy"] = False
-            voice_cog = mock.MagicMock()
+            state["analysis"] = AnalysisState(running=False)
             guild._channels[104] = types.SimpleNamespace(id=104, name="Rooms", type=discord.ChannelType.category)
             for label, picked in (
                 ("deleted", "987654321"),
@@ -505,26 +567,27 @@ async def main() -> None:
             ):
                 for script in (False, True):
                     reset_counts.reset_mock()
-                    with mock.patch.object(dashboard, "forget_voice", voice_cog):
-                        resp = await client.post(
-                            "/dashboard/1/members/42",
-                            cookies=cookies,
-                            headers={"Accept": "application/json"} if script else {},
-                            data={"csrf": csrf, "action": "reset_member", "confirm": "yes", "channel": picked},
-                            allow_redirects=False,
-                        )
+                    resp = await client.post(
+                        "/dashboard/1/members/42",
+                        cookies=cookies,
+                        headers={"Accept": "application/json"} if script else {},
+                        data={"csrf": csrf, "action": "reset_member", "confirm": "yes", "channel": picked},
+                        allow_redirects=False,
+                    )
                     body = await resp.text()
+                    told = (
+                        resp.status == 422 and "Nothing was changed: what you picked" in body
+                        if script
+                        else resp.headers.get("Location") == "/dashboard/1/members/42?msg=channels_unusable"
+                    )
                     check(
-                        resp.status == 422
-                        and "nothing was reset" in body
-                        and reset_counts.await_count == 0
-                        and voice_cog.call_count == 0,
+                        told and reset_counts.await_count == 0,
                         f"a {label} channel resets nothing and says so ({'script' if script else 'plain form'}, {resp.status}, {reset_counts.await_args_list})",
                     )
             for label, fields, expected in (
-                ("the channel picked", {"channel": "101"}, mock.call(1, 42, 101)),
-                ("every channel when none is sent", {}, mock.call(1, 42, None)),
-                ("every channel when the field is empty", {"channel": ""}, mock.call(1, 42, None)),
+                ("the channel picked", {"channel": "101"}, mock.call(1, 42, 101, before=mock.ANY)),
+                ("every channel when none is sent", {}, mock.call(1, 42, None, before=mock.ANY)),
+                ("every channel when the field is empty", {"channel": ""}, mock.call(1, 42, None, before=mock.ANY)),
             ):
                 reset_counts.reset_mock()
                 resp = await client.post(

@@ -1,19 +1,18 @@
-"""Swear jar resets against a day-count flush already under way, through the real code: SwearJar._flush_days, jar_add_day_messages, jar_reset_members and WordCounterDatabase._write over a database that records what it runs, plus the forget calls before and after the delete in the six reset paths and the owner data delete, and that nothing in the real `_write` can suspend before it queues for `_flush_lock` (the check's own session is a plain asyncio.Lock).
+"""Swear jar resets against a day-count flush already under way, through the real code: SwearJar._flush_days, jar_add_day_messages, the jar resets of resets.py, jar_reset_members and WordCounterDatabase._write over a database that records what it runs (the check's own session is a plain asyncio.Lock), plus what the owner's data deletion makes it forget (`forget_target`).
 
-`_write` reads the flush's rows before it queues for `_flush_lock`, with no await in between, and a reset's delete takes that lock too, so a flush that has its counts is always queued ahead of a later reset's delete and the delete removes what it wrote. The mutation run puts a wait between reading and queueing, and the check must fail then. Run from the WordCounter repo root:
+A flush reads its counts once it holds `_flush_lock`, and a reset takes its own out of them first and then deletes under that lock, so neither order brings a wiped count back. The mutation run reads the counts before the lock is asked for, and the check must fail then. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_reset_flush_check.py
 """
 
-import ast
 import asyncio
 import os
-import pathlib
 import sys
 import types
 
 sys.path.insert(0, os.getcwd())
 from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
+from cogs.utils import resets  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 
 FAILS = []
@@ -49,6 +48,15 @@ class RecordingSession:
                 self.order.append("delete")
         return []
 
+    async def execute(self, sql, params=()):
+        """The one read a reset makes, for a saved analysis: there is none."""
+
+        class Empty:
+            async def fetchone(self):
+                return None
+
+        return Empty()
+
     async def commit(self):
         pass
 
@@ -56,9 +64,11 @@ class RecordingSession:
 class Store(S.SwearJarQueries):
     _write = D.WordCounterDatabase._write
     _guild_lock = D.WordCounterDatabase._guild_lock
+    _free_for_reset = D.WordCounterDatabase._free_for_reset
 
-    def __init__(self, slow_connect=False):
+    def __init__(self, slow_connect=False, early_read=False):
         self.db = RecordingSession()
+        self.early_read = early_read
         self.db_session = asyncio.Lock()
         self._flush_lock = asyncio.Lock()
         self._guild_locks = __import__("weakref").WeakValueDictionary()
@@ -68,112 +78,73 @@ class Store(S.SwearJarQueries):
         pass
 
     async def ensure_connected(self):
-        # The mutation: a wait between reading the rows and queueing for the lock (the first caller only, the flush).
+        # The first caller only, the flush: the reset's delete then gets the flush lock before it.
         if self.slow_connect:
             self.slow_connect = False
             await asyncio.sleep(0.02)
 
+    async def jar_add_day_messages(self, counts):
+        await super().jar_add_day_messages(dict(counts) if self.early_read else counts)
 
-async def race(slow_connect, member):
-    store = Store(slow_connect)
+
+async def race(member, *, slow_connect=False, early_read=False):
+    store = Store(slow_connect, early_read)
+    cogs = {}
     bot = types.SimpleNamespace(
-        db=store, tree=types.SimpleNamespace(add_command=lambda c: None), get_cog=lambda name: None
+        db=store,
+        tree=types.SimpleNamespace(add_command=lambda c: None),
+        get_cog=cogs.get,
+        get_guild=lambda guild_id: None,
     )
-    jar = SJ.SwearJar(bot)
+    jar = cogs["SwearJar"] = SJ.SwearJar(bot)
     jar.day_counts[(10, 20, 500)] = 5
     jar.day_counts[(10, 21, 500)] = 3
     # Another counter write holds the flush lock, so the flush has to wait for it.
     await store._flush_lock.acquire()
     flush = asyncio.create_task(jar._flush_days())
     await asyncio.sleep(0)
-    # The reset paths: forget, delete, forget.
-    if member:
-        jar.forget_member(10, 20)
-        reset = asyncio.create_task(store.jar_reset_members(10, 20))
-        await asyncio.sleep(0)
-        jar.forget_member(10, 20)
-    else:
-        jar.forget(10)
-        reset = asyncio.create_task(store.jar_reset_members(10))
-        await asyncio.sleep(0)
-        jar.forget(10)
+    reset = asyncio.create_task(resets.reset_jar_member(bot, 10, 20) if member else resets.reset_jar_all(bot, 10))
     await asyncio.sleep(0.05)
     store._flush_lock.release()
-    await asyncio.gather(flush, reset)
+    _, refused = await asyncio.gather(flush, reset)
+    check(refused is None, f"the reset ran ({refused})")
     return store.db.days, store.db.order, dict(jar.day_counts)
 
 
 async def runtime_checks():
-    days, order, left = await race(False, member=True)
+    days, order, left = await race(member=True)
     check(
         days == {(10, 21, 500): 3} and order == ["insert", "delete"],
-        f"a member reset after a flush took its counts deletes what the flush wrote, and the other member's count stays ({days}, {order})",
+        f"a member reset behind a flush that took its counts leaves none of theirs, and the other member's count stays ({days}, {order})",
     )
     check(not left, f"nothing is left in memory to flush back ({left})")
-    days, order, left = await race(False, member=False)
+    days, order, left = await race(member=True, slow_connect=True)
     check(
-        days == {} and order == ["insert", "delete"],
-        f"a whole-jar reset after a flush took its counts leaves no day rows ({days}, {order})",
+        days == {(10, 21, 500): 3} and order == ["delete", "insert"],
+        f"a flush that took its counts and gets the lock after a member's reset writes none of theirs ({days}, {order})",
+    )
+    days, order, left = await race(member=False)
+    check(days == {}, f"a whole-jar reset behind a flush that took its counts leaves no day rows ({days}, {order})")
+    days, order, left = await race(member=False, slow_connect=True)
+    check(
+        days == {} and order == ["delete"],
+        f"a flush that gets the lock after a whole-jar reset has nothing left to write ({days}, {order})",
     )
 
-    # Mutation: a wait before queueing lets the reset's delete go first, and the flush writes the wiped counts back.
-    days, order, _ = await race(True, member=True)
+    bot = types.SimpleNamespace(db=None, tree=types.SimpleNamespace(add_command=lambda c: None))
+    jar = SJ.SwearJar(bot)
+    jar.day_counts.update({(10, 20, 500): 5, (11, 20, 500): 2, (10, 21, 500): 3})
+    await jar.forget_target(20, "user")
+    check(
+        dict(jar.day_counts) == {(10, 21, 500): 3},
+        f"the owner's data deletion drops a member's unsaved counts in every server ({dict(jar.day_counts)})",
+    )
+
+    # Mutation: with the counts read before the lock is asked for, the reset's delete goes first and the flush writes the wiped counts back.
+    days, order, _ = await race(member=True, slow_connect=True, early_read=True)
     check(
         order == ["delete", "insert"] and (10, 20, 500) in days,
-        f"mutation (a wait between reading the rows and queueing for the flush lock) brings the wiped count back, so the runtime check bites ({days}, {order})",
-    )
-
-
-def static_checks():
-    # Every reset path forgets before and after its delete: before, so a flush that starts while the delete waits leaves the IDs out; after, for counts that came in meanwhile.
-    paths = [
-        ("cogs/counter_cmds.py", "forget(", "reset_entire_server"),
-        ("cogs/swear_jar.py", "forget_member(", "jar_reset_members"),
-        ("cogs/swear_jar.py", "forget(", "jar_reset_members"),
-        ("web/dashboard.py", "forget_member(", "jar_reset_members"),
-        ("web/dashboard.py", "forget(", "reset_entire_server"),
-        ("web/swearjar.py", "forget(", "jar_reset_members"),
-        ("OwnerCommands.py", "jar.forget(", "delete_by_id"),
-    ]
-    for rel, forget_call, db_call in paths:
-        text = pathlib.Path(rel).read_text(encoding="utf-8")
-        ast.parse(text)
-        found_ok = False
-        start = 0
-        while True:
-            at = text.find(db_call, start)
-            if at < 0:
-                break
-            window_before, window_after = text[max(0, at - 900) : at], text[at : at + 600]
-            if forget_call in window_before and forget_call in window_after:
-                found_ok = True
-                break
-            start = at + 1
-        check(found_ok, f"{rel}: {forget_call} called both before and after {db_call}")
-
-
-def session_lock_check():
-    # The ordering needs `_write` to queue for the flush lock without suspending first: every await before it is one that doesn't suspend (planning, an open pool) or the server's lock, which a day-count write (no server) never takes.
-    import inspect
-
-    source = inspect.getsource(D.WordCounterDatabase._write)
-    awaits = [line.strip() for line in source.splitlines() if "await " in line and not line.strip().startswith("#")]
-    flush_at = next((i for i, line in enumerate(awaits) if "self._flush_lock" in line), None)
-    allowed = (
-        "await planned.executemany(",
-        "await self.ensure_connected()",
-        "await held.enter_async_context(self._guild_lock(",
-    )
-    check(
-        flush_at is not None and all(line.startswith(allowed) for line in awaits[:flush_at]),
-        f"_write queues for the flush lock with nothing that suspends before it but the server's lock ({awaits[: flush_at + 1] if flush_at is not None else awaits})",
-    )
-    planned = inspect.getsource(D._Planned)
-    check("await " not in planned, "planning the statements never suspends")
-    ensure = inspect.getsource(D.WordCounterDatabase.ensure_connected)
-    check(
-        ensure.count("await ") == 1 and "if self.pool is None:" in ensure,
-        "ensure_connected only waits when the pool isn't open yet",
+        f"mutation (the counts read before the flush lock is asked for) brings the wiped count back, so the runtime check bites ({days}, {order})",
     )
 
 
@@ -271,8 +242,6 @@ async def main():
         len(committed) > 2,
         f"mutation (a rollback that swallows its failure and keeps the connection): the retry commits the refused batch's statements as well as each row's, so the check bites (committed {len(committed)})",
     )
-    static_checks()
-    session_lock_check()
 
 
 asyncio.run(main())
