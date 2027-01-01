@@ -1,6 +1,8 @@
 """The server banner: a 960 x 540 picture of the server's top members and totals that WordCounter keeps as the server's Discord banner, where the server turns it on with /banner or on the dashboard.
 
-Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both, and that the server's tracking is on, and otherwise marks the banner paused and sends nothing; it starts again by itself once everything is back. Every UPDATE_SECONDS the loop looks at each enabled banner that is paused or whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off, longer each time, from FIRST_BACKOFF up to MAX_BACKOFF; a 429 waits RATE_LIMITED_WAIT or what Discord asks for, and a 403 also pauses it like a lost permission. An error over one server's banner is logged, backs off the same way and leaves the other servers' banners alone, while an outage (a 5xx, a network error or a database that is away) also ends the pass, so it is counted and logged once for all of them. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar, and only what they did in channels that everyone in the server can see.
+Discord requires Server Boost Level 2 (the BANNER feature) and Manage Server permission to update a server banner. Each update checks both plus active tracking, pausing the banner if anything is missing and resuming automatically once restored. Every UPDATE_SECONDS, the loop checks enabled banners that are paused or due for refresh, fetches numbers via `cogs/utils/lookup.py`, and only uploads a new image when the fingerprint changes.
+
+Refusals back off from FIRST_BACKOFF up to MAX_BACKOFF; 429s wait RATE_LIMITED_WAIT (or Retry-After if longer), and 403s also pause the banner. Per-server errors back off that server alone, while outages (5xx, network errors or database failures) end the pass so they log once. Previews skip the boost/permission gates so servers below Level 2 can still see how the banner looks. Only current, counted members are shown (using server display names and avatars), counting only channels visible to @everyone.
 """
 
 from __future__ import annotations
@@ -105,7 +107,7 @@ class ServerBanner(commands.Cog):
         await background.close_all([*self._previewing.values(), *self._fetching.values()], "server banner preview")
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
-        """For a data deletion (`stored_data.delete`): drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
+        """Called by `stored_data.delete`: drops cached avatars for a deleted user or cached state for a deleted server, and queues banners for recheck on the next pass so a deleted member disappears right away instead of waiting for the refresh interval."""
         self._forgotten += 1
         for kept in (self._faces, self._fetching):
             for key in [key for key in kept if key[0] == target_id]:
@@ -141,7 +143,7 @@ class ServerBanner(commands.Cog):
         return await self._shared(self._fetching, key, lambda: cards.avatar(member), keep)
 
     async def collect(self, guild: discord.Guild, settings: BannerSettings) -> tuple[BannerData, Faces]:
-        """What the banner shows now, from the same lookups as /count, over the banner's time frame (its days in the server's time zone, its month in UTC). Anyone can see a server's banner, so only the channels everybody in the server can see count. Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time, also in the overall points, only where the server counts it. The Members total counts people, bots left out."""
+        """Gathers banner data using the same lookups as `/count` over the banner's time frame (days in the server's time zone, month in UTC). Because server banners are public, only channels visible to @everyone count. Excludes departed members, bots, ignored roles/members and banned users, and includes voice time (including in overall points) only when enabled. The Members total counts humans only."""
         rules = (await self.bot.db.get_rules(guild.id)).settings
         voice_on = rules.track_voice
         channels = lookup.public_channels(guild)
@@ -226,7 +228,7 @@ class ServerBanner(commands.Cog):
     async def _shared(
         self, going: dict[Any, asyncio.Task[Any]], key: Any, make: Callable[[], Any], keep: Callable[[Any], None]
     ) -> Any:
-        """What `make` returns, made once for everyone who asks for `key` while it is being made, and then given to `keep`. Taking the key out of `going` meanwhile, as a deletion does, means that the result isn't kept and that whoever asks next has it made again."""
+        """Deduplicates concurrent `make` calls for the same `key`, passing the result to `keep` once done. If `key` is removed from `going` mid-flight (such as on data deletion), the result isn't cached and future callers rebuild it."""
         task = going.get(key)
         if task is None:
             task = going[key] = asyncio.ensure_future(make())
@@ -264,7 +266,7 @@ class ServerBanner(commands.Cog):
             return
         forgotten = self._forgotten
         data, faces = await self.collect(guild, row.settings)
-        # What is noted is the banner as it was drawn, so one sent without an avatar is sent again once the avatar is there. One that has it stays up while the avatar can't be had.
+        # Record the fingerprint of what was actually drawn so a banner sent without a missing avatar re-uploads once the avatar loads, while an existing banner stays up during an avatar fetch failure.
         fingerprint = data.drawn(faces).fingerprint()
         if not row.paused and row.fingerprint in (fingerprint, data.fingerprint()):
             return
@@ -528,7 +530,7 @@ class BannerPanel(RedrawnView):
             self.stop()
 
     def _turn(self, on: bool):
-        """The button that turns the banner on, or off. It does what it says even when it is pressed twice, because it doesn't go by how the banner stands when the press is heard."""
+        """Callback that turns the banner on or off explicitly (idempotent even on double-clicks instead of toggling current state)."""
 
         async def callback(interaction: discord.Interaction) -> None:
             done = "The banner is on." if on else "The banner is off. The last one stays up until someone changes it."

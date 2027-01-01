@@ -226,7 +226,7 @@ class MessageWork:
 
 @dataclass(eq=False)
 class PayDay:
-    """The server the daily pay is at, and who lost their streak since it began there: anyone fined, reset, deleted or banned meanwhile doesn't get the clean streak role the pay worked out for them. `dropped` is set when it's the whole server's data that went."""
+    """Tracks the guild currently running daily payouts and any user IDs that lost their streak mid-pass (fined, reset, deleted or banned), preventing them from receiving the clean-streak role. `dropped` marks a whole-server deletion or reset."""
 
     guild_id: int
     lost: set[int] = field(default_factory=set)
@@ -246,7 +246,7 @@ def safe_money(settings: dict[str, Any], units: int) -> str:
 
 
 def past_its_record(message: discord.Message) -> bool:
-    """Whether a message is so old that the record of its fine may be deleted (FINE_HISTORY_DAYS), so nobody can tell any more what it was fined."""
+    """Returns True if a message is older than `FINE_HISTORY_DAYS`, when its original fine record may have been pruned."""
     return time.time() - message.created_at.timestamp() >= FINE_HISTORY_DAYS * DAY_SECONDS
 
 
@@ -276,7 +276,7 @@ def earning_footer(settings: dict[str, Any]) -> str:
 
 
 class FormModal(ManagerModal):
-    """A settings form built from (label, default, placeholder, max length) tuples, each cut to what Discord takes, because it refuses the whole form for one text that is too long. On submit it hands the stripped answers to `handler` in order. Fields that allow more than 200 characters become paragraph boxes."""
+    """Builds a settings modal from `(label, default, placeholder, max_length)` tuples, clipping each field to Discord's limits so one oversized default never rejects the whole modal. Passes stripped values to `handler` in order; fields over 200 characters use paragraph inputs."""
 
     def __init__(
         self,
@@ -391,7 +391,7 @@ class JarSettingsView(SectionMenu):
         self.analysis = AnalysisState(analysis_running(self.bot, self.guild.id), bundle["analysis"])
 
     async def _saving(self, change: Awaitable[Any]) -> Any:
-        """Waits for a change of what the listeners go by, and has them read it again straight away, also when it failed: one whose answer was lost may have been saved. The goal isn't part of that, and a reset drops the cached state itself (resets.py)."""
+        """Runs a jar settings update and invalidates cached listener state right afterward (even on failure, since a lost commit reply may still have saved). Goal updates skip this, and resets invalidate state themselves (`resets.py`)."""
         try:
             return await change
         finally:
@@ -1009,7 +1009,7 @@ class JarSettingsView(SectionMenu):
         await self.refresh_and_edit(interaction, **self._words_done(edit, None, "on the list already"))
 
     def _words_done(self, edit: WordEdit, tier: int | None, reason: str) -> dict[str, Any]:
-        """What the next panel says about an edit of the word list. `reason` is why words of it were skipped. Words that are put back have no `tier`: each goes to its own."""
+        """Builds the status banner after a word-list edit. `reason` explains why any words were skipped; restored default words have `tier=None` since each returns to its default tier."""
         if edit.full:
             return self._done(WORDS_FULL, WARNING_COLOR)
         said = []
@@ -1216,7 +1216,7 @@ class JarSettingsView(SectionMenu):
         label: str,
         target: int,
     ) -> None:
-        """Saves a goal in place of `goal`, the one the server has, whose jar has these `settings`. It starts from zero, even when an admin only changes one that is running, and keeps the channel and the ping of a running one as long as WordCounter can still use them. Any other goal is announced in the channel the settings are open in, or in its parent when that is a thread."""
+        """Replaces `goal` with a new goal starting at zero (even when editing an active one). Keeps the running goal's announcement channel and ping setting if still usable; otherwise defaults to the current channel (or its parent for threads)."""
         current = goal if goal and not goal["completed_at"] else None
         channel_id, ping = (current["channel_id"], bool(current["ping"])) if current else (None, False)
         said = [f"Goal set: {safe_name(label)}, {safe_money(settings, target)}."]
@@ -1415,7 +1415,7 @@ class SwearJar(commands.Cog):
         self._building.pop(guild_id, None)
 
     def forget(self, target_id: int) -> None:
-        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-jar and whole-server resets (resets.py) and the data deletions (through `forget_target`) call it before their delete and again after: a save reads its counts once it has the database's flush lock, which the delete takes too, so one that gets it after the delete finds the ID's counts gone, and the delete removes what an earlier one wrote. The second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a save that got the lock right after it write the counts back."""
+        """Drops all in-memory state for a user or guild ID: cached state, spam tracking and unsaved day counts. Whole-jar/server resets (`resets.py`) and data deletions (`forget_target`) call this both before and after deleting from the database. Because day-count flushes read under the database flush lock (also held by deletes), calling before stops a pending flush from saving deleted counts, and calling after clears any counts buffered while the delete waited."""
         self.invalidate(target_id)
         for work in self._working:
             if target_id in (work.guild_id, work.user_id):
@@ -1467,7 +1467,7 @@ class SwearJar(commands.Cog):
             log.warning("Couldn't take the clean streak role after a jar reset in guild %s", guild_id, exc_info=error)
 
     async def state(self, guild_id: int) -> JarState:
-        """Returns the server's JarState, reused for STATE_TTL seconds and built once for every message that asks while it is built. With the jar off the state has no matcher, which tells the listeners to stop early. While the database can't be reached, the expired state is used instead (resilience.kept_while_down), so swears are still filtered and counted."""
+        """Returns cached `JarState` (reused for `STATE_TTL` seconds, deduplicating concurrent builds). When the jar is off, `matcher` is None so listeners return early. During database outages, falls back to the expired cache (`resilience.kept_while_down`) so filtering and counting continue."""
         state = self.states.get(guild_id)
         if state is not None and time.monotonic() - state.loaded_at < STATE_TTL:
             return state
@@ -1727,9 +1727,9 @@ class SwearJar(commands.Cog):
         remove: Sequence[discord.Member] = (),
         lost_by: Callable[[int], bool] = lambda _: False,
     ) -> Exception | None:
-        """Gives `add` the role and takes it from `remove`. Does nothing if the role is gone or isn't the jar's to touch (see left_alone), and never gives one with staff permissions. `lost_by(user_id)` is asked right before and right after one is given, and says whether the member may no longer have it.
+        """Assigns `role` to `add` and removes it from `remove`. Skips missing or protected roles (`left_alone`), never assigns roles with staff permissions, and checks `lost_by(user_id)` before and after granting in case the member lost eligibility mid-call.
 
-        One member's error doesn't keep the change from the others, but a missing permission does, which each of them would run into, and so do MAX_ROLE_FAILURES outages in a row. Returns the first error that means Discord couldn't be reached, so a caller that needs every change made can try again.
+        Single-member errors don't stop other updates, whereas missing permissions or `MAX_ROLE_FAILURES` consecutive outages abort the batch. Returns the first outage error so callers can retry later.
         """
         role = guild.get_role(role_id or 0)
         if role is None or left_alone(guild, role):
@@ -1852,7 +1852,7 @@ class SwearJar(commands.Cog):
     async def run_daily(self, today: int) -> None:
         """Credits every finished day since the last one processed, for each server with the jar on, then moves the Potty Mouth role if a new week has started.
 
-        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again after a wait that grows with each failure (`_daily_waits`); old jar_fines and jar_days rows are pruned all the same. An outage of the database or of Discord concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again. One server's slow statement can look just like an outage, so the server a pass ended at is taken last the next time, after the others and the pruning.
+        `today` is the current UTC day and is never credited itself; processed days are recorded in `processed_day` so retries are idempotent. A per-server error is logged and backed off in `_daily_waits` without stopping other servers or pruning old `jar_fines`/`jar_days` rows. Database or Discord outages abort the pass and re-raise so the loop tracks and retries it; the server where an outage struck moves to the back of the next pass (`_daily_last`) so one slow guild can't starve the rest.
 
         Most servers have nobody to pay on most days. They cost no round trip of their own: all of them are marked at once (`jar_pass_quiet`).
         """
@@ -1877,7 +1877,7 @@ class SwearJar(commands.Cog):
             await db.jar_pass_quiet([guild_id for guild_id in last if self._payable(guild_id)], today - 1, week)
 
     def _payable(self, guild_id: int) -> discord.Guild | None:
-        """The server when the daily pass may do its part there now. Not for one in a Discord outage or not fully loaded, which has no roles and members to go by and is paid once it's back, for one that waits after a failure, or for a banned one: a ban deletes a server's rows, but one that broke off partway can leave some."""
+        """Returns the guild if daily payout can run for it now, or None if unavailable, not fully loaded, in per-guild failure backoff, or blacklisted (a partial ban cleanup can leave rows behind)."""
         guild = self.bot.get_guild(guild_id)
         if guild is None or guild.unavailable or guild.me is None or not self._daily_waits.due(guild_id):
             return None
@@ -1949,7 +1949,7 @@ class SwearJar(commands.Cog):
             await db.jar_mark_week(guild.id, week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:
-        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it. Nobody gets one with staff permissions (see _set_role), and one that is the clean streak role too stays where it is (`same_roles`). Raises when Discord couldn't be reached for any of it, so the week isn't marked as done and is tried again."""
+        """Assigns the Potty Mouth role to last week's top offender (Monday to Sunday UTC) and removes it from everyone else. Leaves it unassigned if nobody swore or the top offender is banned, skips staff roles (`_set_role`) and skips rotation if it's also the clean-streak role (`same_roles`). Re-raises Discord outage errors so the week isn't marked done."""
         role = guild.get_role(settings["potty_role_id"] or 0)
         if role is None or same_roles(settings) or left_alone(guild, role):
             return
