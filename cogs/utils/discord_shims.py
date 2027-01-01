@@ -295,15 +295,6 @@ def send_event(bot: Any, listener: Callable[..., Any], name: str, *args: Any, **
     bot._schedule_event(listener, name, *args, **kwargs)
 
 
-# DPY-SHIM: view-steady-ids
-# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
-# Retire when: discord.py tells publicly whether a control was given its custom ID.
-# A control nobody named gets a random ID each time it is built, and only those may be replaced.
-def has_own_custom_id(item: Any) -> bool:
-    """Whether the control was given its custom ID, instead of getting a random one from discord.py. True for one that doesn't say."""
-    return bool(getattr(item, "_provided_custom_id", True))
-
-
 # DPY-SHIM: view-pre-edit-register
 # Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
 # Retire when: discord.py can register a view for a message publicly before the edit that shows it.

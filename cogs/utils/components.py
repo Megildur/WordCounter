@@ -599,12 +599,8 @@ class SteadyIds:
             base += f":{_id_words(self.id_scope)[:30]}"
         # Link buttons aren't dispatchable; a provided id is already steady.
         controls = [item for item in self.walk_children() if item.is_dispatchable()]  # type: ignore[attr-defined]
-        # discord.py marks an id given here as provided too; `steady_id` says it's ours, and it is empty when the id has to be made again.
-        unnamed = [
-            item
-            for item in controls
-            if not discord_shims.has_own_custom_id(item) or getattr(item, "steady_id", None) == ""
-        ]
+        # discord.py calls a control persistent when its id was given, which a DynamicItem's always is, and counts an id given here too. `steady_id` says it's ours, and it is empty when the id has to be made again.
+        unnamed = [item for item in controls if not item.is_persistent() or getattr(item, "steady_id", None) == ""]
         taken = {item.custom_id for item in controls if item not in unnamed}
         for item in unnamed:
             name = f"{base}:{_action_name(item)}"

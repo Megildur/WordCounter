@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "tests" / "helpers"))
 from wc_sqlite_db import make_db
 from cogs.counter_cmds import SettingsMenuView
 from cogs.utils import rules
-from cogs.utils.components import BRAND_COLOR, create_v2_container, make_button
+from cogs.utils.components import BRAND_COLOR, SteadyIds, create_v2_container, make_button
 from cogs.utils.menus import SectionMenu
 from cogs.utils.settings_pages import KEYWORD_PAGES
 from paginator import ButtonPaginator
@@ -185,6 +185,78 @@ async def settings_menu() -> list[str]:
     return problems
 
 
+class _Panel(SteadyIds, discord.ui.LayoutView):
+    """A view of these controls, each in a row of its own."""
+
+    def __init__(self, *controls: discord.ui.Item) -> None:
+        super().__init__()
+        for control in controls:
+            self.add_item(discord.ui.ActionRow(control))
+
+
+class _Kept(discord.ui.DynamicItem[discord.ui.Button], template=r"kept:(?P<number>\d+)"):
+    """A button that works after a restart, because its state is in its ID."""
+
+
+def given_or_made() -> list[str]:
+    """What is wrong with the IDs of controls that were given one, of every kind, which keep it, and of those that weren't, which get one that stays the same."""
+    problems = []
+    menus = (
+        discord.ui.Select,
+        discord.ui.UserSelect,
+        discord.ui.RoleSelect,
+        discord.ui.ChannelSelect,
+        discord.ui.MentionableSelect,
+    )
+
+    def built() -> tuple[_Panel, list[discord.ui.Item], list[discord.ui.Item]]:
+        given = [discord.ui.Button(label="Go", custom_id="given:Button")]
+        made = [discord.ui.Button(label="Go")]
+        for kind in menus:
+            options = {"options": [discord.SelectOption(label="One")]} if kind is discord.ui.Select else {}
+            given.append(kind(custom_id=f"given:{kind.__name__}", **options))
+            made.append(kind(placeholder=kind.__name__, **options))
+        return _Panel(*given, *made), given, made
+
+    first, given, made = built()
+    random = [control.custom_id for control in made]
+    first.to_components()
+    names = ["given:Button", *(f"given:{kind.__name__}" for kind in menus)]
+    if [control.custom_id for control in given] != names:
+        problems.append(f"a given ID was replaced: {[control.custom_id for control in given]}")
+    ids = [control.custom_id for control in made]
+    if set(ids) & set(random) or len(set(ids)) != len(ids):
+        problems.append(f"a control without an ID of its own keeps a random one or shares one: {ids}")
+    second, given, made = built()
+    second.steady_ids_from(first)
+    second.to_components()
+    if [control.custom_id for control in made] != ids:
+        problems.append("a made ID changes on a redraw")
+    if [control.custom_id for control in given] != names:
+        problems.append("a given ID is replaced on a redraw")
+    return problems
+
+
+def dynamic_items() -> list[str]:
+    """What is wrong with a DynamicItem beside an ordinary button. discord.py takes only an ID that fits its template, so a made one would raise."""
+    problems = []
+    kept, button = _Kept(discord.ui.Button(label="Keep", custom_id="kept:7")), discord.ui.Button(label="Go")
+    panel = _Panel(kept, button)
+    try:
+        sent = [control["custom_id"] for row in panel.to_components() for control in row["components"]]
+    except ValueError as error:
+        return [f"a view with a DynamicItem can't be drawn: {error!r}"]
+    if kept.custom_id != "kept:7" or sent != ["kept:7", button.custom_id] or button.custom_id == "kept:7":
+        problems.append(f"a DynamicItem isn't sent with its own ID: {sent}")
+    again, other = _Kept(discord.ui.Button(label="Keep", custom_id="kept:7")), discord.ui.Button(label="Go")
+    after = _Panel(again, other)
+    after.steady_ids_from(panel)
+    after.to_components()
+    if [again.custom_id, other.custom_id] != sent:
+        problems.append("the IDs beside a DynamicItem change on a redraw")
+    return problems
+
+
 async def main() -> None:
     failures: list[str] = []
 
@@ -282,6 +354,15 @@ async def main() -> None:
         failures.append(problem)
     if len(failures) == 0:
         print("PASS /settings keeps the ID of every control that still does the same thing")
+
+    # 8. Controls that were given an ID, and DynamicItems, keep theirs
+    for passed, problems in (
+        ("a given ID stays and a made one is steady, for buttons and every kind of menu", given_or_made()),
+        ("a DynamicItem keeps its own ID", dynamic_items()),
+    ):
+        failures.extend(problems)
+        if not problems:
+            print(f"PASS {passed}")
 
     if failures:
         for f in failures:

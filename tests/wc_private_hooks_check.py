@@ -489,27 +489,6 @@ async def one_listener():
     check(failed == [("on_message", "LookupError")], f"its error is reported like any other listener's ({failed})")
 
 
-def custom_ids():
-    """view-steady-ids"""
-    kinds = {
-        "button": discord.ui.Button,
-        "string menu": discord.ui.Select,
-        "user menu": discord.ui.UserSelect,
-        "role menu": discord.ui.RoleSelect,
-        "channel menu": discord.ui.ChannelSelect,
-        "mentionable menu": discord.ui.MentionableSelect,
-        "text box": discord.ui.TextInput,
-    }
-    wrong = [
-        name
-        for name, kind in kinds.items()
-        for given in ({}, {"custom_id": "x"})
-        if discord_shims.has_own_custom_id(kind(**given)) is not bool(given)
-    ]
-    check(not wrong, f"a control says whether it was given its custom ID ({wrong})")
-    check(discord_shims.has_own_custom_id(types.SimpleNamespace()), "one that doesn't say is left alone")
-
-
 async def ahead_of_the_edit():
     """view-pre-edit-register"""
     state = discord.Client(intents=discord.Intents.none())._connection
@@ -1147,7 +1126,6 @@ def main():
     asyncio.run(self_check())
     asyncio.run(a_session_loading())
     asyncio.run(one_listener())
-    custom_ids()
     asyncio.run(ahead_of_the_edit())
     asyncio.run(error_hooks())
     loops()
