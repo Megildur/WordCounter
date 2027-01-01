@@ -559,6 +559,16 @@ async def pressed_before_the_redraw():
         rule = await saved(db)
         check(rule.case_sensitive and rule.once_per_message, f"two switches pressed {how} are both saved")
 
+        db, menu = await fresh("match")
+        switches = [(find(menu, discord.ui.Button, label), None) for label in ("Exact case", "Once per message")]
+        await db.save_keyword_rule(GUILD_ID, R.replace(await saved(db), alert_mode="every"))
+        await press(*switches)
+        rule = await saved(db)
+        check(
+            (rule.case_sensitive, rule.once_per_message, rule.alert_mode) == (True, True, "every"),
+            f"and pressed {how} on a page from before somebody else's change they leave that change alone ({rule})",
+        )
+
         db, menu = await fresh("people", people_mode="ignore", roles=frozenset({10}))
         await press(
             (find(menu, discord.ui.RoleSelect, "Roles"), [10, 11]), (find(menu, discord.ui.UserSelect, "Members"), [20])
