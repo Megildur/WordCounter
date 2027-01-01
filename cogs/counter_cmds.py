@@ -445,7 +445,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             self._confirmation(
                 container,
                 "**Reset everything?** Pick what to delete. It can't be undone.\n"
-                "- **Stats and settings:** every member's counts (words, messages, attachments, emojis, keywords and voice time), who has been analyzed, the tracked and ignored channels and the keyword list. The swear jar stays.\n"
+                "- **Stats and settings:** every member's counts (words, messages, attachments, emojis, keywords and voice time), who has been analyzed, the tracked and ignored channels, the keyword list and its rules, every other counting and display setting, the server banner's settings and the numbers on the website's Analytics page. The swear jar stays.\n"
                 "- **Swear jar:** its settings, word list, channel rules, goal, balances, fines and swear counts. Stats and tracking stay.\n"
                 "- **Both:** everything above.",
                 "Reset stats and settings",

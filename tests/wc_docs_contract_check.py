@@ -6,6 +6,8 @@ Run from the WordCounter repo root:
 
 import asyncio
 import os
+import pathlib
+import re
 import sys
 import types
 from unittest import mock
@@ -19,7 +21,10 @@ import discord  # noqa: E402
 from discord import app_commands  # noqa: E402
 from discord.ext import commands, tasks  # noqa: E402
 
-from web import link_preview, pages  # noqa: E402
+from cogs import server_banner  # noqa: E402
+from cogs.utils import analytics_store, components, config, database, lookup, swear_store, voice_time  # noqa: E402
+from cogs.utils import web_sessions  # noqa: E402
+from web import auth, link_preview, pages  # noqa: E402
 
 FAILS = []
 OWNER_GUILD = discord.Object(int(os.environ["ALLOWED_GUILDS"].split(",")[0]))
@@ -84,6 +89,57 @@ def unmapped(bot, modules=None, app_modules=None) -> list:
     return [f"/{name}" for name in top if name not in modules] + [name for name in menus if name not in app_modules]
 
 
+def readme_problems(bot, text: str) -> list:
+    """Where the README's command table differs from the bot's commands: one that is missing or gone, and an option with another name, place or need. An option with choices may be written as its choices (<Global/Guild>)."""
+    listed = dict(re.findall(r"^\| `/([a-z_ ]+?)((?: [<\[][^`]*)?)` \|", text, flags=re.M))
+    listed |= {name: "" for name in re.findall(r"^\| `/([a-z_ ]+)` \|", text, flags=re.M)}
+    every = list(bot.tree.walk_commands()) + list(bot.tree.walk_commands(guild=OWNER_GUILD))
+    real = {item.qualified_name: item for item in every if not isinstance(item, app_commands.Group)}
+    problems = [f"/{name} is only in the README" for name in listed.keys() - real.keys()]
+    for name, item in real.items():
+        if name not in listed:
+            problems.append(f"/{name} isn't in the README")
+            continue
+        told = re.findall(r"([<\[])([^>\]]+)[>\]]", listed[name])
+        wanted = [
+            ("<" if option.required else "[", {option.display_name, "/".join(c.name for c in option.choices)})
+            for option in item.parameters
+        ]
+        if len(told) != len(wanted) or any(
+            mark != need or word not in names for (mark, word), (need, names) in zip(told, wanted, strict=True)
+        ):
+            problems.append(f"/{name}{listed[name]} has {[(need, sorted(names)) for need, names in wanted]}")
+    return sorted(problems)
+
+
+# What the Privacy Policy says, with the number the code goes by. A number that changes has to change there too, with the page's "Last revised" date.
+CLAIMS = (
+    ("for the last {} days, day by day", database.DAILY_KEEP_DAYS),
+    ("The counts per day are kept for {} days", database.DAILY_KEEP_DAYS),
+    ("in total, per month and, for the last {} days, per day", database.DAILY_KEEP_DAYS),
+    (
+        "for the days when at least {} people wrote in that channel. They are deleted after",
+        analytics_store.HOURS_PEOPLE,
+    ),
+    ("wrote in that channel. They are deleted after {} days", analytics_store.ANALYTICS_KEEP_DAYS),
+    ("no message text and no IP address. They are deleted after {} days", analytics_store.ANALYTICS_KEEP_DAYS),
+    ("deleted automatically after {} days", config.LOG_RETENTION_DAYS),
+    ("show a message's fine, and are deleted after {} days", swear_store.FINE_HISTORY_DAYS),
+    ("which days were clean. These are deleted after {} days", swear_store.DAY_HISTORY_DAYS),
+    ("We keep at most {} for one person", web_sessions.SESSIONS_PER_USER),
+    ("when it ends ({} days later)", auth.SESSION_MAX_AGE // 86_400),
+    ("holds a random value for up to {} minutes", auth.STATE_MAX_AGE // 60),
+    ("saves only the seconds in section 03, at least every {} minutes", voice_time.CHECKPOINT_SECONDS // 60),
+    ("for at most {} people at a time", server_banner.MAX_FACES),
+    ("at most {:,} of them, each shown for up to an hour", components.NAME_CACHE_LIMIT),
+    ("only rounded while fewer than {} have", lookup.GLOBAL_EXACT_SERVERS),
+)
+
+
+def policy_problems(text: str) -> list:
+    return [claim.format(number) for claim, number in CLAIMS if claim.format(number) not in text]
+
+
 async def main():
     bot = await load_bot()
     commands_seen = len(list(bot.tree.walk_commands())) + len(list(bot.tree.walk_commands(guild=OWNER_GUILD)))
@@ -113,6 +169,39 @@ async def main():
         groups.setdefault(item["module"], set()).add(item["name"])
     shown = {name: set(listed) for name, listed in link_preview.COMMAND_GROUPS.items()}
     check(shown == groups, f"the /commands link preview lists the commands there are ({shown} and {groups})")
+
+    readme = pathlib.Path("README.md").read_text("utf-8")
+    wrong = readme_problems(bot, readme)
+    check(not wrong, f"the README lists every command with its options ({wrong})")
+    for change in (("[user] [private]", "[member] [private]"), ("single_user <target>", "single_user [target]")):
+        check(len(readme_problems(bot, readme.replace(*change))) == 1, f"mutation: {change[1]} in the README is caught")
+    check(
+        readme_problems(bot, readme.replace("`/owner cogs`", "`/owner dogs`"))
+        == ["/owner cogs isn't in the README", "/owner dogs is only in the README"],
+        "mutation: so is a command under another name",
+    )
+
+    policy = pathlib.Path("web/templates/privacy.html").read_text("utf-8")
+    wrong = policy_problems(policy)
+    check(not wrong, f"the Privacy Policy's numbers are the code's ({wrong})")
+    check(components.NAME_TTL == 3600 and lookup.GLOBAL_MIN_SERVERS == 5, "and so are the two it writes out in words")
+    with mock.patch.object(sys.modules[__name__], "CLAIMS", ((CLAIMS[0][0], 121),)):
+        check(len(policy_problems(policy)) == 1, "mutation: a limit that moves without the policy is caught")
+    kept = {
+        "guild_settings",
+        "server_banners",
+        "hourly_counts",
+        "voice_users",
+        "keyword_scope",
+        "analytics_daily_guild",
+    }
+    check(kept <= set(database.TRACKING_TABLES), "a reset of stats and settings deletes all that its texts name")
+    for name in ("cogs/counter_cmds.py", "web/templates/server_resets.html"):
+        text = pathlib.Path(name).read_text("utf-8")
+        told = all(
+            part in text for part in ("every other counting and display setting, the server banner's", "voice time")
+        )
+        check(told, f"and {name} names them")
 
     # Mutations: the checks above must notice a command left out of MODULES and an over-long description.
     check(
