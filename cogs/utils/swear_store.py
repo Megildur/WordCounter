@@ -477,12 +477,6 @@ class SwearJarQueries:
             [("DELETE FROM jar_channels WHERE guild_id = ?", [(guild_id,)])], kept_guild=guild_id, sync_lists=True
         )
 
-    async def jar_member(self, guild_id: int, user_id: int, week_start: float) -> dict[str, Any]:
-        """Returns a member's jar as a dict (see `member_from`). `week_start` is the timestamp their week's fines are added up from."""
-        await self.ensure_connected()
-        async with self.db_session:
-            return member_from(await self.db.run_many(member_statements(guild_id, user_id, week_start)))
-
     async def jar_bundle(
         self,
         guild_id: int,
@@ -546,7 +540,7 @@ class SwearJarQueries:
         message: int | None = None,
         goal: bool = False,
     ) -> dict[str, Any]:
-        """Reads what a jar command answers from in one round trip, as a dict with the server's "settings" and whatever else was asked for: "member" (as `jar_member`, with `week_start`), "fine" (the swears and the amount in units a message was fined for, or None if it wasn't or its record has been pruned) and "goal" (as `jar_goal`)."""
+        """Reads what a jar command answers from in one round trip, as a dict with the server's "settings" and whatever else was asked for: "member" (as `member_from`, with the week's fines added up from the timestamp `week_start`), "fine" (the swears and the amount in units a message was fined for, or None if it wasn't or its record has been pruned) and "goal" (as `jar_goal`)."""
         statements: list[tuple[str, Sequence[Any]]] = [
             (f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,))
         ]

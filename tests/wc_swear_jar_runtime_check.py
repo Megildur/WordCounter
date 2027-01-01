@@ -473,7 +473,7 @@ async def many_servers():
         "the two members who wrote are paid",
     )
     check(asked <= 45, f"41 servers two days behind take few statements, not several each ({asked})")
-    shown = await w.db.jar_member(105, CAROL, 0)
+    shown = (await w.db.jar_lookup(105, member=CAROL))["member"]
     await w.jar.run_daily(TODAY + 1)
     left = w.rows("SELECT streak FROM jar_members WHERE guild_id = 105")
     check(
@@ -901,7 +901,7 @@ async def swears_around_midnight():
         w.has(ALICE, balance=-10, streak=streak, best=streak)
         w.day(ALICE, TODAY - 1, 5)
         await w.jar.on_message(w.message(1, "damn", at=TODAY * DAY + 60))
-        shown = await w.db.jar_member(G, ALICE, 0)
+        shown = (await w.db.jar_lookup(G, member=ALICE))["member"]
         page = (await w.db.dashboard_member_bundle(G, ALICE, 0))["jar_member"]
         board = await w.db.jar_leaderboard(G, "streak")
         check(

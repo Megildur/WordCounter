@@ -160,10 +160,10 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
     )
 
     db2, lock2 = make_db(handler)
-    jm = await db2.jar_member(1, 2, 0.0)
+    jm = (await db2.jar_lookup(1, member=2))["member"]
     check(
         lock2.acquires == 1 and lock2.sessions[-1].round_trips == 1 and jm["week_fines"] == 4 and jm["swears"] == 7,
-        f"jar_member takes 1 lock hold and 1 RT (got {lock2.sessions[-1].round_trips})",
+        f"jar_lookup reads a member's jar in 1 lock hold and 1 RT (got {lock2.sessions[-1].round_trips})",
     )
 
     db3, lock3 = make_db(handler)
