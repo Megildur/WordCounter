@@ -1,6 +1,6 @@
 """Counts for the website's analytics pages that no other table has: how often each command is used, which days servers add or remove WordCounter, and how the website answers.
 
-Each is a daily total (cogs/utils/analytics_store.py) and goes to `bot.db.count_events`, which writes it with the waiting message counts. A command counts once for its server, on the day in that server's time zone, and once in the whole bot's totals, which name no server. Nothing here sees who used a command, who visited a page, or any address. The website's answers arrive many at a time, so they are added up in memory and handed over once a minute, before the owner's page is shown and when the module unloads. A server banned from WordCounter isn't counted as joining or leaving after the ban.
+Each metric is stored as a daily total (cogs/utils/analytics_store.py) and queued via `bot.db.count_events` alongside pending message counts. Commands increment both the server's daily total (in its time zone) and the bot-wide total (which names no server). Nothing here records who ran a command, who visited a page or any IP address. Website responses arrive frequently, so they are aggregated in memory and flushed once a minute, before the owner page renders and on unload. Banned servers aren't counted when joining or leaving after their ban.
 
 Messages per hour, the fourth thing the pages need, are counted by cogs/counter.py with the message itself.
 """
@@ -54,19 +54,19 @@ class Analytics(commands.Cog):
         await background.hand_over(self.hand_over(), "website answers")
 
     def answered(self, part: str, status: int) -> None:
-        """Counts one answer of the website, by the part of the site it came from and the kind of status."""
+        """Counts one website response by site section and status group."""
         key = day_number(discord.utils.utcnow()), f"{part} {status // 100}xx"
         self.answers[key] = self.answers.get(key, 0) + 1
 
     async def hand_over(self) -> None:
-        """Gives the website's answers counted so far to the database's waiting counts, which keep them through an outage."""
+        """Hands buffered website response counts over to the database queue so they survive outages."""
         if not self.answers:
             return
         answers, self.answers = self.answers, {}
         await self.bot.db.count_events([(None, day, WEB, item, count) for (day, item), count in answers.items()])
 
     async def _count(self, events: list[Event]) -> None:
-        """Counts these. Only with ACTIVITY_FLUSH_SECONDS at 0 are they written here, so only then can that fail, and they wait for the next write."""
+        """Queues daily analytics events. Only flushes immediately when `ACTIVITY_FLUSH_SECONDS <= 0`, where a failed flush leaves them queued for the next write."""
         try:
             await self.bot.db.count_events(events)
         except Exception as error:
@@ -88,7 +88,7 @@ class Analytics(commands.Cog):
 
     @hand_over_regularly.before_loop
     async def _before_hand_over(self) -> None:
-        # The website answers while the start still waits for the database. What it counted meanwhile waits here, so nothing is written before the tables are ready; the first run comes as soon as the bot is.
+        # The website serves requests before the database finishes starting, so counts stay buffered here until startup completes and the first loop turn runs.
         await self.bot.wait_until_ready()
 
     @commands.Cog.listener()

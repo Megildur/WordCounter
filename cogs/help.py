@@ -1,6 +1,6 @@
 """The /help guide, the /ad poster and the welcome message sent when the bot joins a server.
 
-All three are Components v2 with a pixel-art banner from `assets/` attached as a file. The guide's text lives in `HELP_PAGES` and is shown with the shared paginator, with a menu of its pages and the link buttons on every page. Command names in the guide and the welcome are mentions that open the command (`read_mentions`). In a server WordCounter is in, /ad's card is a message WordCounter posts in the channel itself, for anyone who could post it there; elsewhere it is the user's own reply. In a server WordCounter is in, both commands read its rules (kept in memory) for where public answers may go: /help is private wherever a lookup would be, and /ad isn't posted outside the command channels.
+All three use Components v2 with a pixel-art banner attached from `assets/`. The guide's text lives in `HELP_PAGES` and renders via the shared paginator with a section jump menu and link buttons on every page. Command names in the guide and welcome become clickable mentions once `read_mentions` runs. In servers WordCounter belongs to, `/ad` posts its card directly to the channel (for members who could post there themselves) while elsewhere it replies as the invoker; both commands also respect the server's private-answer and command-channel rules from cached settings.
 """
 
 from __future__ import annotations
@@ -311,7 +311,7 @@ class AdTurn:
         self.window = discord_shims.window_start(bucket)
 
     def give_back(self) -> None:
-        """Takes the card off the person's count when it didn't go out, and frees the channel's turn, unless a later post has taken a turn since (this try failed after its minute was over), whose minute stands."""
+        """Refunds the user's `/ad` count if sending failed and frees the channel's cooldown unless a newer post has already started a fresh window."""
         if discord_shims.window_start(self.bucket) == self.window:
             self.bucket.reset()
         posts = AD_POSTS.get(self.user_id, [])
@@ -368,7 +368,7 @@ def link_buttons(
 
 
 def mentions_of(fetched: Iterable[app_commands.AppCommand]) -> dict[str, str]:
-    """The mention people can press of each slash command Discord lists, by the command's full name. A group itself can't be run, so only the commands in it have one."""
+    """Maps each slash command's full name to its clickable Discord mention. Command groups aren't runnable directly, so only leaf commands are included."""
     mentions = {}
     waiting: list[app_commands.AppCommand | app_commands.AppCommandGroup] = [
         command for command in fetched if command.type is discord.AppCommandType.chat_input
@@ -487,7 +487,7 @@ def welcome_view(bot: commands.Bot, mentions: dict[str, str]) -> discord.ui.Layo
 
 
 def welcome_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    """Returns where to post the welcome: the system channel, otherwise the first text channel by position, age-restricted ones last, whichever first gives the bot every permission in WELCOME_NEEDS, otherwise None. A channel Discord hides from the bot is passed over, because an administrator's cached permissions there say yes to everything."""
+    """Picks where to post the welcome card: the system channel first, then the first text channel by position (age-restricted channels last) where WordCounter has every permission in `WELCOME_NEEDS`, or None. Skips obfuscated channels because cached admin permissions falsely report full access there."""
     me = guild.me
     if me is None:
         return None
@@ -552,7 +552,7 @@ class HelpCog(commands.Cog, name="Help"):
         return self.bot.get_guild(interaction.guild_id or 0) is not None
 
     async def _command_channels(self, interaction: discord.Interaction) -> str:
-        """The server's command channels, when /ad's card may not be posted in this one (`public_places`). "" when it may, also while the server's rules can't be read in time."""
+        """Returns the server's command channels when `/ad` isn't allowed in the current channel (`public_places`), or "" if posting is allowed (or if server rules time out)."""
         try:
             rules = await rules_in_time(self.bot, interaction.guild_id)
         except Exception:

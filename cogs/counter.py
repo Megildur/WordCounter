@@ -70,7 +70,7 @@ OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
 
 def in_turn(listener: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
-    """For a listener whose first argument is a message: what happens to one message is worked through one event at a time, in the order Discord sent it. Each event runs in a task of its own and waits for the database, so a delete could otherwise finish before the edit it came after, and leave the edit's counts behind."""
+    """Serializes event handlers per message ID in arrival order. Without this, concurrent database waits could let a delete finish before an earlier edit and leave stale edit counts behind."""
 
     @functools.wraps(listener)
     async def run(self: Counter, message: discord.Message, *rest: Any) -> None:
@@ -106,7 +106,7 @@ def with_listed_keywords(
 class UserStatsPaginator(lookup.SeenAtEachPress, ButtonPaginator):
     """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one. Voice time (when the server counts it) shows beside the totals and on each month.
 
-    `viewer` is the one person who sees the pages, or None when everyone in the channel does. A channel is named, with its numbers and keywords, only when they can see it (for None, when the whole server can); the others are added up on one line, without their keywords. The totals of all time and of a month hold every channel, but don't name a keyword that was said only in those others.
+    `viewer` is the single member allowed to see the pages, or None if everyone in the channel can. Channels are named with their counts and keywords only when visible to the viewer (or to @everyone if public); hidden channels are summed into one unnamed line. All-time and monthly totals still include every channel, while hiding keywords that only appeared in hidden channels.
     """
 
     previous_label = "Newer"
@@ -407,7 +407,10 @@ class Counter(commands.Cog):
         )
 
     async def _counted_at(self, message: discord.Message, place: Place) -> tuple[int, bool] | None:
-        """Returns (when, everywhere) for a message whose counts the tables hold, or None when they don't hold it. `when` is 0 for one counted as it arrived, and the time (a snowflake) of the member's analysis for one that counted it later. `everywhere` is False when its channel wasn't counted as it arrived, so that only the keywords set to reach such channels were. A message sent while tracking was on was counted as it arrived, unless `left_out` has it. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages. The same goes for one sent before its channel was added, which only an analysis after that counted in full, and for one in a channel that was left out when the analysis began. Only such an older message is looked up in the database; the rest are told apart by the server's kept tracking periods, resets and lists."""
+        """Returns `(when, everywhere)` if this message's counts are in the tables, or None otherwise. `when` is 0 if counted live on arrival, or the snowflake of the `/analyze_chat` run that counted it later. `everywhere` is False if its channel wasn't tracked on arrival so only keywords configured for untracked channels counted.
+
+        Messages sent during a live tracking period counted on arrival unless listed in `left_out`. Messages from before tracking, during a tracking gap, before a reset or before their channel was tracked only count if `/analyze_chat` analyzed that member afterward (avoiding subtracting counts that were never added). Only those older messages hit the database; recent ones are decided from cached tracking periods, resets and channel list history.
+        """
         channel_id = place.channel_id
         periods, resets, lists = await self.bot.db.get_kept_history(message.guild.id)
         spans = lists.left_out(lambda then: family_tracked(place.related, then.watched, then.ignored), channel_id)
@@ -445,7 +448,7 @@ class Counter(commands.Cog):
     async def _counted(
         self, rules: ServerRules, place: Place, message: discord.Message
     ) -> tuple[MessageStats, Place] | None:
-        """Returns what the message counted for in the tables and the place it counted by, or None when they don't hold it. Both can differ from what its text and channel say now: the text may have been edited since (`counted_as`), and the channel may not have been counted yet when it was sent (`left_out`, and `_counted_at` for a message that isn't in it)."""
+        """Returns the stats originally recorded for this message and its channel placement, or None if the tables don't hold it. Both can differ from the message's current state: text may have been edited while follow-edits was off (`counted_as`), and the channel may not have been tracked when sent (`left_out` and `_counted_at`)."""
         counted = await self._counted_at(message, place)
         if counted is None:
             return None
@@ -481,7 +484,7 @@ class Counter(commands.Cog):
             self.counted_as.popitem(last=False)
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
-        """For a data deletion (`stored_data.delete`): the messages of a user or a server that can still be edited or deleted have no counts left to change, and a server's keyword totals go."""
+        """Called by `stored_data.delete`: drops in-memory edit/delete tracking for the deleted user or server and clears cached keyword totals for a deleted server."""
         self.alerts.forget(target_id)
         for message in self.bot.cached_messages:
             if target_id in (message.author.id, message.guild and message.guild.id):
@@ -491,7 +494,7 @@ class Counter(commands.Cog):
 
     @staticmethod
     def _still_under_rules(rules: ServerRules, message: discord.Message, stats: MessageStats) -> MessageStats:
-        """The part of a message's counts that was counted under the rules in force now, so an edit or a delete may change it. A message older than the server's last change to its counting rules was counted under other rules, so it is left alone entirely; a keyword whose rule changed (or that was added) after the message is left out."""
+        """Filters a message's stats down to what still matches the current counting rules so edits or deletes adjust safely. Messages older than the server's last counting-rule change are left alone completely, and keywords added or edited after the message are omitted."""
         if message.id < rules.settings.rules_at:
             return NOTHING
         keywords = {
@@ -511,7 +514,7 @@ class Counter(commands.Cog):
     async def _apply(
         self, message: discord.Message, rules: ServerRules, channel_id: int, since: int | None = None, **changes: Any
     ) -> bool:
-        """Puts a message's changes with the waiting counts. Returns False, with nothing counted, when its author or server was banned while the rules were read, since their data is being deleted by then, or when `queue_activity` turned them away (`since` is for an edit or a delete, see there)."""
+        """Queues a message's count deltas into pending activity. Returns False without counting if the author or server was banned while reading rules, or if `queue_activity` rejected the delta (`since` guards edits and deletes against stale data)."""
         if blacklist.blocked_by(self.bot, (message,)):
             return False
         # The month (UTC) and the day and hour (in a time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
@@ -644,7 +647,7 @@ class Counter(commands.Cog):
     @tasks.loop(hours=6)
     @resilience.keep_running
     async def prune_daily(self) -> None:
-        """Deletes daily counts older than DAILY_KEEP_DAYS and the analytics tables' rows older than ANALYTICS_KEEP_DAYS (each a day more, for servers behind UTC); months and all-time totals stay. A table that fails doesn't keep the others from being pruned; its error is raised at the end, so the loop tries again."""
+        """Prunes daily counts older than DAILY_KEEP_DAYS and analytics rows older than ANALYTICS_KEEP_DAYS (with a 1-day buffer for time zones behind UTC); monthly and all-time totals stay. Failures on one table don't block the rest, and the error is re-raised at the end so the loop retries."""
         now = discord.utils.utcnow()
         failed: Exception | None = None
         for tables, keep_days in ((DAILY_TABLES, DAILY_KEEP_DAYS), (ANALYTICS_TABLES, ANALYTICS_KEEP_DAYS)):

@@ -221,7 +221,7 @@ def interrupted_view(kind: str, member_id: int | None = None, off: str | None = 
 
 
 def card_refusal(interaction: discord.Interaction) -> str | None:
-    """Why the bot couldn't keep a card up to date in this channel, or None when it can. An answer to a command shows without any permission, but it can only be edited as an answer for 15 minutes, and an analysis goes on for longer, also after a restart."""
+    """Returns why the bot can't keep a progress card updated in this channel, or None if it can. An interaction reply works without channel permissions, but interaction tokens expire after 15 minutes while an analysis can run much longer or resume after a restart."""
     can = interaction.app_permissions
     in_thread = isinstance(interaction.channel, discord.Thread)
     needs = [(can.view_channel, "View Channel")]
@@ -238,7 +238,7 @@ def card_refusal(interaction: discord.Interaction) -> str | None:
 
 
 def goes_on_after(error: BaseException) -> bool:
-    """Whether a saved run that stopped on this error can go on once the database answers again. That includes a write that may or may not have been saved, because a run goes on from what the database holds."""
+    """Returns True if a saved crawl that stopped on `error` can resume once the database recovers (including writes with an unknown commit outcome, since resumes read from persisted state)."""
     if isinstance(error, CommitOutcomeUnknown) and error.__cause__ is not None:
         error = error.__cause__
     return resilience.is_transient_error(error) and resilience.dependency_of(error) == "database"
@@ -267,20 +267,20 @@ def can_pass(error: Exception) -> bool:
 
 
 def wait_after(error: Exception, backoff: resilience.Backoff, what: str) -> float:
-    """How long to wait before a call that failed with an error that can pass is tried again: the backoff's next wait, or the one Discord asked for if that is longer (up to CRAWL_GIVE_UP_SECONDS, after which it is asked again anyway). The failure is counted on the network's outage, which logs one line for all of them, and `what` says there what failed."""
+    """Returns how long to back off after a retryable Discord failure: the backoff delay or Discord's Retry-After if longer (capped at CRAWL_GIVE_UP_SECONDS). Records the failure on the network outage tracker under `what`."""
     resilience.tracker("network").record_failure(error, what)
     return backoff.next_delay(min(resilience.retry_after(error), CRAWL_GIVE_UP_SECONDS))
 
 
 def answered(backoff: resilience.Backoff) -> None:
-    """Notes that Discord answered. Only a call that had failed before ends the network's outage, or one channel that keeps failing would start a new one after every page of the others."""
+    """Records a successful Discord call. Only clears the network outage tracker if a previous call failed, so one broken channel doesn't reset the outage state after every good page elsewhere."""
     if backoff.tries:
         resilience.tracker("network").record_recovery()
         backoff.reset()
 
 
 def can_read(channel: discord.abc.GuildChannel | discord.Thread, me: discord.Member) -> bool:
-    """Returns whether the bot can read the channel's history: View Channel and Read Message History, plus Connect for voice and stage channels. A channel Discord hides from it, or a thread in one, is refused before the permissions are asked, because the ones the cache holds for it are made up."""
+    """Returns True if the bot can read message history in `channel` (View Channel and Read Message History, plus Connect for voice and stage channels). Rejects obfuscated channels (and threads inside them) up front because cached permissions for them are synthetic."""
     if is_hidden(channel):
         return False
     try:
@@ -426,9 +426,9 @@ def within(spans: Iterable[Span], message_id: int) -> bool:
 class LiveCoverage:
     """Decides which old messages still need counting, so nothing the live counters already counted is counted again.
 
-    `periods` are the (start, end) snowflake spans in which messages were counted live, with end None while one is still open. `resets` maps (user_id, channel_id) to the snowflake of a reset, with 0 meaning all users or all channels. `history` is for a swear run: the (start, end) stretches of each channel and thread that earlier runs counted. `cutoff` is the snowflake of the moment the command ran, which is saved with a run. `authors` are the members being counted, whose resets are the only ones besides everyone's that matter; None takes them all. `left_out` returns the (start, end) spans in which a channel or thread wasn't counted although the server was, because its lists left it out then (`ChannelScope.left_out`); None says that there are none.
+    `periods` are the `(start, end)` snowflake spans when messages were counted live (`end` is None if still open). `resets` maps `(user_id, channel_id)` to a reset snowflake, with 0 meaning all users or all channels. `history` is for swear runs: `(start, end)` spans per channel or thread already covered by earlier runs. `cutoff` is the snowflake when the command ran, persisted with the run. `authors` restricts which user resets apply (besides global resets); None includes all users. `left_out` returns `(start, end)` spans when a channel or thread was excluded while the server was tracked (`ChannelScope.left_out`), or None if there are none.
 
-    `scan_before` is where a search starts reading, working back in time. It is the command's moment, or an earlier one when live counting has been on since then, because newer messages were counted live, though not earlier than `widened`, when the last channel that counts now began to. A crawl asks `reads` for each channel instead.
+    `scan_before` is where a message search starts paging backward: the command's snowflake, or earlier if live counting has been active since then, clamped no earlier than `widened` (when the newest currently tracked channel started counting). History crawls ask `reads` per channel instead.
     """
 
     def __init__(
@@ -583,7 +583,7 @@ class ChannelScope:
         author: Author,
         heard: int = 0,
     ) -> MessageStats:
-        """What a past message counts for by the server's rules, as the live counter measures it. A thread the server's cache doesn't hold, such as an archived one, is given as the thread itself, or as its id once `thread_parents` has its parent: with neither it would count as an ordinary channel. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live. `heard` is the ID of a message such keywords were counted in (`LiveCoverage.heard`), which leaves them out, but for the ones added after it; 0 for any other message."""
+        """Measures a past message under the server's rules, matching the live counter. Pass uncached threads (such as archived ones) as a `Thread` object or register their parent in `thread_parents` first so they aren't treated as plain channels. Because analysis only reads tracked channels, keywords with custom untracked-channel rules are only counted live; `heard` is the ID of a message where such keywords were already counted live (`LiveCoverage.heard`), skipping them unless added later (0 for all other messages)."""
         if isinstance(channel, int):
             channel = self.fetched.get(channel, channel)
         place = place_of(self.guild, channel, self.watched, self.ignored, self.thread_parents)
@@ -657,7 +657,7 @@ class ChannelScope:
         return max((*dates, *self.lists.changed.values())) > moment
 
     def widened(self) -> int:
-        """When the last channel that counts now began to: before that, live counting left out something this analysis counts. A listed channel the cache doesn't hold, such as an archived thread, may be one, so its last change counts too. The entries 0 and 1 aren't channels (`list_history`, and the list entry that means every channel)."""
+        """Returns the latest moment a currently tracked channel started being counted (marking when live counting stopped skipping it). Includes uncached listed channels like archived threads, and ignores sentinel IDs 0 and 1 (`list_history` and whole-server mode)."""
         counted = [channel for channel in (*self.guild.channels, *self.guild.threads) if self.check(channel)[0]]
         ends = [end or 0 for channel in counted for _start, end in self.left_out(channel)]
         unseen = [
@@ -668,7 +668,7 @@ class ChannelScope:
         return max([*ends, *unseen], default=0)
 
     async def _look_up(self, channel_id: int) -> discord.abc.GuildChannel | discord.Thread | None:
-        """Asks Discord for a channel the cache doesn't hold. Returns None when it is gone, closed to the bot or of a kind discord.py doesn't know. An error that can pass is tried again as the search's own are, and one that doesn't pass raises SearchUnavailable: the member is analyzed only once, so leaving the messages out would lose them for good, while the channel history the run then reads needs no lookup and waits out a longer outage."""
+        """Fetches an uncached channel from Discord, returning None if it's deleted, inaccessible or an unknown channel type. Retries transient errors like search does, and raises SearchUnavailable on repeated failures so the run falls back to history crawl instead of silently dropping messages."""
         backoff = resilience.Backoff(SEARCH_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
         while True:
             try:
@@ -758,13 +758,13 @@ class StatusMessage:
             log.warning("Could not update analysis status message: %s", errors[-1])
 
     async def refresh(self, view: discord.ui.LayoutView) -> None:
-        """Shows the progress so far. Once Discord has refused an edit there is no other until the result, which is tried again because the bot can have been let back into the channel by then: a run of hours would ask in vain every few seconds."""
+        """Edits the progress card. After Discord refuses an edit, skips mid-run updates until the final summary (which retries once in case permissions were restored) rather than failing every few seconds during a multi-hour run."""
         if not self.refused:
             await self.show(view)
 
 
 class WithoutForgotten(Mapping):
-    """A read-only view of `counts` that leaves out the IDs in `forgotten` at the moment it is read, which for a database write is after it holds the flush lock, which a deletion holds too. A write that was already waiting when the owner deleted someone's data then finds that ID gone."""
+    """Read-only view of `counts` that filters out `forgotten` IDs at read time. Because database writes iterate it only after acquiring the flush lock (which deletions also hold), any deletion that finished while the write was waiting takes effect before the write."""
 
     def __init__(self, counts: Mapping[int, Any], forgotten: set[int]) -> None:
         self.counts, self.forgotten = counts, forgotten
@@ -1099,7 +1099,7 @@ class AnalyzeConfirmView(ConfirmPanel):
 
 
 def tracked(method):
-    """Registers the task that runs an analysis in `self._tasks` for the whole call, so `cog_unload` can cancel it even while it is still loading members or saving the run, and in `self._reading` with its server, so leaving the server can. The method's first argument is the server or the interaction. A call made after the cog was unloaded is refused by cancelling it."""
+    """Tracks an analysis task in `self._tasks` (so `cog_unload` can cancel it even during member loading or saving) and in `self._reading` by guild (so guild removal cancels it). Expects the guild or interaction as the first argument, and cancels immediately if the cog is already unloaded."""
 
     @functools.wraps(method)
     async def wrapper(self, where, *args, **kwargs):
@@ -1285,7 +1285,7 @@ class AnalyzeChat(commands.Cog):
         return (user_id for user_id in user_ids if user_id not in forgotten and user_id not in blacklist.ids(self.bot))
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
-        """Makes every running analysis drop a user, or a server's own analysis stop: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. A data deletion (`stored_data.delete`) calls it before the delete. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row and notes it there for a swears run (`stored_data.ID_LISTS`), and calls this again after it, in case the run was resumed in between from the row as it was before."""
+        """Called by `stored_data.delete` before and after a deletion so running analyses drop a deleted user's in-memory counts and stop counting them (or stop a deleted server's run). Any write already waiting on the flush lock re-checks `forgotten` once it acquires the lock (`WithoutForgotten` and checkpoint totals). Saved interrupted runs aren't in memory; `stored_data.ID_LISTS` strips the ID from their database rows (and records it in `left_out` for swear runs), and the post-delete call catches any run resumed in between."""
         for guild_id, forgotten in self.running_guilds.items():
             # A swears run saves this set, so a server's ID goes only into its own run's, which is over.
             if kind == "user" or guild_id == target_id:
@@ -1356,7 +1356,7 @@ class AnalyzeChat(commands.Cog):
         return None if (await self.bot.db.get_rules(guild_id)).counts_anything() else NOTHING_COUNTED_MESSAGE
 
     async def _begin(self, interaction: discord.Interaction) -> bool:
-        """The start of every analysis command. Someone who isn't a manager is turned away at once, with no database read, and so is a command in a channel where the bot couldn't keep its card up to date. Everyone else's interaction is deferred, because the checks that follow read the database and can wait behind a running analysis' saves, which would push the first answer past Discord's 3 seconds. Returns False after refusing."""
+        """Common entry check for all analysis commands. Rejects non-managers and channels where the bot can't keep its progress card updated immediately with no database read, then defers before database checks that could wait behind an active run's writes. Returns False if rejected."""
         reason = manager_check_error(interaction) or card_refusal(interaction)
         if reason:
             await interaction.response.send_message(view=error_view(reason), ephemeral=True)
@@ -1375,7 +1375,7 @@ class AnalyzeChat(commands.Cog):
     async def _resume_interrupted(
         self, interaction: discord.Interaction, expected_kind: str, target_id: int | None = None
     ) -> bool:
-        """Every command calls this after its checks and before starting a run. A run that was interrupted in this server is continued here when it is of `expected_kind` and, for one member, of `target_id`; another one is explained instead. Returns False when nothing stands in the way of a new run, which includes a run with no member left to count, which is removed, and a swear run whose jar was turned off, which is ended with what it has counted."""
+        """Checks for a saved interrupted run before starting a new one. Resumes it directly if it matches `expected_kind` (and `target_id` for single-member runs), or explains why it blocks starting another. Returns False when a new run can proceed, including after cleaning up an empty run or finishing a swear run whose jar was turned off."""
         # Asked before the server is claimed, so somebody else's command in that moment isn't told that an analysis is running.
         if interaction.guild.id not in self.running_guilds and not await self.bot.db.saved_analysis(
             interaction.guild.id
@@ -1460,7 +1460,7 @@ class AnalyzeChat(commands.Cog):
         return guild
 
     async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
-        """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots, banned members and members the server ignores are never counted: marked as analyzed, one who isn't ignored any more could not be counted later."""
+        """Returns members still needing analysis and how many humans were skipped as already analyzed. Bots, banned members and ignored members are skipped without being marked analyzed so un-ignoring someone later still allows analyzing them."""
         # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
         guild = await self._load_members(guild)
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
@@ -1508,7 +1508,7 @@ class AnalyzeChat(commands.Cog):
     async def _live_status(
         self, status: StatusMessage, render: Callable[[], discord.ui.LayoutView]
     ) -> AsyncGenerator[None]:
-        """Edits the progress message every PROGRESS_INTERVAL seconds while the block runs. `render` builds a fresh view each time. The refresh task is stopped however the block ends. A card that can't be drawn is logged once and tried again at the next edit, because the numbers it shows are only for looking at: an error raised here would make a run that was saved look failed."""
+        """Edits the progress message every PROGRESS_INTERVAL seconds while the block runs (`render` builds a fresh view each time), stopping the refresh task on exit. Render errors are logged once and retried on the next tick so a display glitch can't make a completed run look failed."""
 
         async def refresh() -> None:
             logged = False
@@ -1535,7 +1535,7 @@ class AnalyzeChat(commands.Cog):
         what: str,
         undo: Callable[[], None] = lambda: None,
     ) -> bool:
-        """Runs the last write of an analysis and returns what it returns. While the database can't be reached it is tried again, after a wait that doubles from CRAWL_RETRY_SECONDS to CRAWL_RETRY_MAX_SECONDS, for as long as it takes; `undo` is called after each failure, and `what` names the write in the log. A write that may have been saved isn't tried again (`resilience.is_transient_error`)."""
+        """Runs an analysis's final database write, retrying transient database outages with exponential backoff (CRAWL_RETRY_SECONDS up to CRAWL_RETRY_MAX_SECONDS) until it succeeds. Calls `undo` after each failed attempt and logs under `what`. Never retries errors where the commit outcome is unknown (`resilience.is_transient_error`)."""
         backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
         while True:
             try:
@@ -1674,7 +1674,7 @@ class AnalyzeChat(commands.Cog):
         scope: ChannelScope,
         progress: Progress,
     ) -> None:
-        """Counts one member's past messages with search, paging back from `coverage.scan_before`. A page that comes back short while the search's total says more exist is searched again, up to SEARCH_RECHECKS more passes and MAX_RECHECK_WINDOWS per sweep. An empty page is searched again only when at least a page's worth is missing: a spurious empty page partway back leaves that much uncounted, while a total that is merely a little high would cost two more searches for nothing."""
+        """Counts one member's past messages via Discord search, paging backward from `coverage.scan_before`. Re-queries short pages while Discord's total reports missing messages (up to SEARCH_RECHECKS passes and MAX_RECHECK_WINDOWS per pass), retrying empty pages only when at least a full page is missing to avoid wasted requests from slightly inflated totals."""
         seen: set[int] = set()
         starts = [coverage.scan_before]
         for sweep in range(1 + SEARCH_RECHECKS):
@@ -1702,7 +1702,7 @@ class AnalyzeChat(commands.Cog):
     async def _crawl_targets(
         self, guild: discord.Guild, scope: ChannelScope, progress: Progress
     ) -> list[HistoryChannel]:
-        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads, without the kinds the server doesn't count. Tracked channels it can't read are added to `progress.unreadable`, or to `progress.hidden` when Discord hides them from the bot and no manager put the channel itself on a list, and so are threads it can't read in a channel it can. Channels whose threads couldn't all be listed are added to `progress.unlisted` when Discord refused it, and to `progress.failed` when it kept failing: neither is saved, because a run that is resumed lists them all again. Raises AnalysisCancelled when the server's data was deleted or it was banned meanwhile."""
+        """Collects all readable tracked channels and their active/archived threads (skipping channel kinds the server doesn't count). Records unreadable channels in `progress.unreadable` (or `progress.hidden` for obfuscated channels not explicitly listed), and puts channels whose threads couldn't be listed into `progress.unlisted` (on refusal) or `progress.failed` (on repeated failure); thread listing errors aren't persisted because resumes re-list threads. Raises AnalysisCancelled if the server's data was deleted or banned."""
         me = guild.me
         if me is None:
             return []
@@ -2501,7 +2501,7 @@ class AnalyzeChat(commands.Cog):
         return True
 
     async def _stop_if_not_startable(self, status: StatusMessage, guild_id: int, kind: str) -> bool:
-        """Shows why a run of this kind can't start any more, and returns True, when it has nothing to read any more (`_off_reason`) or another run was saved after its question was asked. The question can wait for minutes, and somebody else's can be open beside it."""
+        """Shows a notice and returns True if the run can no longer start (nothing left to count under `_off_reason`, or another run was saved while the confirmation prompt was open)."""
         reason = await self._off_reason(guild_id, kind)
         saved = None if reason else await self.bot.db.saved_analysis(guild_id)
         if reason is None and saved is None:

@@ -154,7 +154,7 @@ class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
 class SettingsMenuView(RulesPages, SectionMenu):
     """The /settings menu, only usable by the person who opened it.
 
-    `load_state` reads the server's `channels` rows into `watched_ids`, its `ignore` rows into `ignored_ids`, and its counting rules (`rules`) with their `keywords` on every redraw. The counting-rule pages and each keyword's own page come from `RulesPages` (cogs/utils/settings_pages.py). Channel id 1 in the watched set means the whole server is tracked, and then the channel list manages the ignore list instead of the watch list. An empty watched set means tracking is off.
+    `load_state` reloads `channels` into `watched_ids`, `ignore` into `ignored_ids`, and `rules` (including `keywords`) on every redraw. Counting-rule pages and per-keyword pages come from `RulesPages` (cogs/utils/settings_pages.py). Channel ID 1 in `watched_ids` means whole-server mode, where the channel list manages the ignore list instead; an empty set means tracking is off.
     """
 
     sections = SECTIONS
@@ -563,7 +563,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await acknowledge(interaction, "a press on Switch to whole server")
         await self.bot.db.enable_whole_server(self.guild.id)
         self._invalidate_jar()
-        # Read again by the redraw, which then finds it kept.
+        # Warms the tracking-config cache for the redraw right below.
         _, ignored = await self.bot.db.get_guild_tracking_config(self.guild.id)
         but = f", except the {len(ignored)} on the ignore list" if ignored else ""
         await self.refresh_and_edit(
@@ -576,7 +576,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await acknowledge(interaction, "a press in /settings")
         await self.bot.db.switch_to_specific_mode(self.guild.id)
         self._invalidate_jar()
-        # Read again by the redraw, which then finds it kept.
+        # Warms the tracking-config cache for the redraw right below.
         watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
         if watched_ids:
             banner = ("Specific channels are tracked now, the ones below.", SUCCESS_COLOR)
@@ -609,7 +609,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await self._list_changed(interaction, saved, (done, SUCCESS_COLOR))
 
     async def _list_changed(self, interaction: discord.Interaction, saved: bool, done: Banner) -> None:
-        """Redraws after a change to the tracked or the ignored channels. `saved` is False when the mode was switched elsewhere since this page was drawn, so the change was for a list that isn't in use now."""
+        """Redraws after modifying tracked or ignored channels. `saved` is False when the tracking mode changed elsewhere since the page rendered, meaning the edit targeted an inactive list."""
         self._invalidate_jar()
         # A change to the list drops a question about it that was still on its way to the screen.
         await self.refresh_and_edit(
@@ -626,7 +626,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         else:
             saved = await self.bot.db.remove_watched_channels(self.guild.id, selected)
             done = f"No longer tracking: {listed}"
-            # Read again by the redraw, which then finds it kept.
+            # Warms the tracking-config cache for the redraw right below.
             watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
             if not watched_ids:
                 gone = f"{done}\nThat was the last one, so tracking is off now and nothing is counted."
@@ -746,7 +746,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
 class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
     """Pages of ranked members for one metric, with a podium picture on the first page and a row of buttons to switch metric.
 
-    Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric reads the other board first and shows it only once all of it is there. The numbers come from the lookups (cogs/utils/lookup.py), the same as /count gives, and are read again for every switch; only pictures are kept while the board is open. Swears are kept all time only, so their tab ignores the time frame and says so.
+    Build it, call `await load(category)` to query the database and populate the pages, then call `start`. Switching metrics loads the new tab before editing the message. Numbers come from `cogs/utils/lookup.py` (shared with /count) and are re-queried on every switch, while avatars and podium renders stay cached while the board is open. Swears are all-time only, so that tab ignores the time frame and notes it.
     """
 
     SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium", "window", "names", "off")
@@ -999,7 +999,7 @@ class Counter_Cmds(commands.Cog):
     async def on_app_command_completion(
         self, interaction: discord.Interaction, command: app_commands.Command | app_commands.ContextMenu
     ) -> None:
-        """After any command finishes, sends the update note privately to a member who can manage the server (and so run /analyze_chat), once, while the server still has it. It is saved as seen only once it was sent, so a member it couldn't reach gets it after their next command, and a restart never shows it again to one it reached. /settings shows the note itself, so using it counts as seen."""
+        """After any command finishes, sends the update notice ephemerally to managers who haven't seen it yet (while the server still has an active notice). Recorded as seen only after a successful send so missed deliveries retry on the next command and restarts don't repeat it. Opening `/settings` shows the notice inline and marks it seen."""
         if interaction.guild is None or manager_check_error(interaction):
             return
         key = (interaction.guild.id, interaction.user.id)

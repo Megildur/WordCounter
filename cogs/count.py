@@ -78,7 +78,7 @@ CHOICE_LIMIT = 100
 
 
 def resolve_metric(rules: ServerRules, text: str) -> str | None:
-    """Turns what was typed or picked into a lookup metric: a suggestion's value (`keyword_choice`), a metric's name, or a tracked keyword in any case, with or without KEYWORD_PREFIX. None when it is none of them."""
+    """Resolves user input to a lookup metric: an autocomplete choice value (`keyword_choice`), a built-in metric name or a tracked keyword (case-insensitive, with or without `KEYWORD_PREFIX`). Returns None if nothing matches."""
     cleaned = (text or "").strip()
     if cleaned in lookup.METRICS:
         return cleaned
@@ -97,7 +97,7 @@ def resolve_metric(rules: ServerRules, text: str) -> str | None:
 
 
 def keyword_choice(keyword: str) -> app_commands.Choice[str]:
-    """The suggestion for a keyword. Discord takes CHOICE_LIMIT characters of a name and of a value, so a longer keyword is named by its two ends, which is where long ones differ, and its value is a short code that only it has."""
+    """Builds a Discord autocomplete choice for a keyword. Keywords longer than `CHOICE_LIMIT` show both ends (where long keywords usually differ) and use a short hash code as the choice value."""
     name, value = f"Keyword: {keyword}", lookup.KEYWORD_PREFIX + keyword
     if len(name) > CHOICE_LIMIT:
         half = (CHOICE_LIMIT - 1) // 2
@@ -352,7 +352,7 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
 async def metric_choices(
     bot: commands.Bot, interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
-    """Autocomplete for 'what': the five metrics, then the server's keywords, filtered by what has been typed. Discord shows 25 at most. When the keywords can't be read in time, the metrics are suggested alone, because Discord takes no suggestions after 3 seconds."""
+    """Autocomplete for 'what': returns the five built-in metrics followed by matching server keywords (up to Discord's 25-choice limit). Falls back to built-in metrics alone if the database read times out within Discord's 3-second window."""
     typed = folded((current or "").strip())
     choices = [
         app_commands.Choice(name=label, value=metric)
@@ -556,7 +556,7 @@ class TrackWordView(RedrawnView):
 
 
 def showing_everything(rules: ServerRules) -> ServerRules:
-    """The server's rules with every kind of count on, every keyword counted everywhere and for everyone, and nobody and nothing left out (ignored roles and members, command prefixes, bots), so Message Stats can show what a message holds besides what it counted for. How words and keywords are matched stays the server's."""
+    """Clones the server's rules with every metric enabled, all keywords active everywhere for everyone, and all ignores/filters cleared so Message Stats can show what a message contains alongside what actually counted. Preserves the server's word and keyword matching modes."""
     every_count = {setting.name: True for setting in SETTINGS if setting.group == "counted"}
     settings = replace(
         rules.settings,
@@ -645,7 +645,7 @@ class Menus:
             reason = "WordCounter never counts its own messages."
         else:
             reason = not_counted_reason(rules, author, message.content, place, files, stickers)
-        # What the message holds, whoever wrote it wherever, and, when it was counted, what the server's rules made of it. Its plain word count (every word between spaces) is shown too, as Message Word Count showed it.
+        # Measure both raw message contents and what actually counted under the server's rules, plus the plain whitespace word count.
         anywhere = Place(place.channel_id, place.related, "text", True, True)
         anyone = Author(author.user_id, author.role_ids)
         held = showing_everything(rules).measure(message.content, files, stickers, anywhere, anyone) or NOTHING

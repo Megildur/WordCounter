@@ -1,6 +1,6 @@
 """The /kept_data command: what WordCounter keeps about the person who asks, which stays even after a deletion request.
 
-Anyone can use it, anywhere, and it always answers privately. It reads the kept exclusions that name them (`stored_data.KEPT_ROWS`: a server's "don't count this member" list and the keywords that leave them out), and the past swears runs that leave them out until they end (`stored_data.ID_LISTS`), through `bot.db.kept_entries`. For the server it is used in, it says which lists they are on, by keyword; every other server is only counted, so no server's name or keywords show outside it. Then it quotes the Privacy Policy's "What we keep after a deletion request" (`stored_data.KEPT_POLICY`) word for word.
+Anyone can use it anywhere, and replies are always ephemeral. It reads kept exclusion rows (`stored_data.KEPT_ROWS`: server ignore lists and keyword exclusions) plus active past-swears runs that exclude the user until finished (`stored_data.ID_LISTS`) via `bot.db.kept_entries`. For the current server it lists the specific lists and keywords; other servers are counted without revealing their names or keywords. Ends with the Privacy Policy's "What we keep after a deletion request" (`stored_data.KEPT_POLICY`) word for word.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from cogs.utils.config import PRIVACY_URL
 KEYWORDS_TEXT = 250
 # How long each person waits between uses: anyone can use the command anywhere, and each use reads the database.
 COOLDOWN_SECONDS = 10.0
-# The table of the entries that are a saved past swears run, which ends by itself, and not a server's choice.
+# Table name for saved past-swears runs (temporary until the run finishes, unlike server exclusion lists).
 RUNS = "analysis_runs"
 HOW_TO_CHANGE = "The lists are the server's settings: its managers can take you off a list in `/settings` (Who & where, or a keyword's People page) or on the website."
 
