@@ -178,6 +178,23 @@ def forms_carry_the_token(root: Node) -> list[str]:
     ]
 
 
+def typed_text_is_looked_after(root: Node) -> list[str]:
+    """A form with something to type in is one whose changes the dashboard's script keeps (`data-track`), so leaving the page or saving another form doesn't lose them without a question."""
+    posts = [form for form in root.all("form") if (form.attrs.get("method") or "").lower() == "post"]
+    boxes = ("text", "number", "search", None)
+    return [
+        f"{form} has no data-track"
+        for form in posts
+        if "data-track" not in form.attrs
+        and (form.all("textarea") or any(i.attrs.get("type") in boxes for i in form.all("input")))
+    ]
+
+
+def only_controls_are_invalid(root: Node) -> list[str]:
+    controls = ("input", "select", "textarea")
+    return [f"{node}" for node in root.walk() if "aria-invalid" in node.attrs and node.tag not in controls]
+
+
 def new_tabs_are_safe(root: Node) -> list[str]:
     links = [link for link in root.all("a") if link.attrs.get("target") == "_blank"]
     return [
@@ -223,6 +240,8 @@ RULES = {
     messages_inside_main: '<div class="alert">Saved.</div><main></main>',
     menu_links_in_a_nav: '<div class="mobile-menu"><nav><a href="/">Home</a></nav><a href="/terms">Terms</a></div>',
     forms_carry_the_token: '<form method="post"><button>Save</button></form>',
+    typed_text_is_looked_after: '<form method="post"><input type="text" name="keywords"></form>',
+    only_controls_are_invalid: '<fieldset aria-invalid="true"></fieldset>',
     new_tabs_are_safe: '<a href="https://discord.com" target="_blank" rel="noopener">Discord</a>',
     pictures_have_a_size: '<img src="/static/img/botzilla.webp" alt="">',
     nothing_inline: '<p style="color: red">Red</p>',
@@ -325,6 +344,7 @@ async def server_pages() -> None:
                 look(f"{path or '/'} with counts", page)
             for path, fields in (
                 ("/rules/who", {"action": "save", "add_users": "nobody"}),
+                ("/rules/display", {"action": "save", "command_channel": str(pages.GONE)}),
                 (keyword, {"action": "rule", "keyword": "bruh", "alert_mode": "every", "alert_cooldown": "x"}),
                 ("/keywords", {"action": "add", "keywords": ""}),
                 ("/swearjar", {"action": "goal_set", "label": "", "amount": "1.234"}),

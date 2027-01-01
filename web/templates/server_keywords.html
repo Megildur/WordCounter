@@ -24,7 +24,7 @@
 
 <section class="panel" aria-labelledby="add-title">
   <h3 id="add-title">Add keywords</h3>
-  <form method="post" class="form">
+  <form method="post" class="form" data-track="add keywords">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="add">
     <div class="form-row{% if errors.keywords %} has-error{% endif %}" data-field="keywords">
